@@ -1328,7 +1328,7 @@ struct RBLay {
   static_assert(!STREAM_HALF || (R == 4 && (TQ == 1 || TQ == 2) && (NST == 3 || NST == 4)));
   // (five consumer groups, MIXED PIPE, STREAM_HALF, pipelined LONG_BIAS, or pipelined FP16 RB 2Q: full producer WG for setmaxnreg;
   //  STREAM_E8 keeps 32-thr producer so ptxas stays out of C7511 WGMMA serialization on looped E8 streams)
-  static constexpr bool BIG_PROD = (R == 5 || (PIPE && MIXED) || STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && NO_GATE && !K8) || (PIPE && D == 16));
+  static constexpr bool BIG_PROD = (R == 5 || (PIPE && MIXED) || STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && BT <= 4) || (PIPE && D == 16));
   static constexpr int THREADS = R * 128 + (BIG_PROD ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
@@ -1344,7 +1344,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false, bool HACC_PV_T = false>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV) || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && NO_GATE && !K8) || (PIPE && D == 16)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV) || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && BT <= 4) || (PIPE && D == 16)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!HACC_PV_T || (D == 32 && EXP_FMA == 24 && ((K8 && !GATED) || NO_GATE)), "flash90 HACC_PV_T requires D=32 EF24 noGate");
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
@@ -1352,7 +1352,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   static_assert(!PIPE || (MIXED && NST == 4 && SHORT_K && TAIL_K == 16 && R == 4 && D == 32)
                       || (NO_GATE && !RB && !KEEP_KV && R == 4 && D == 32 && (NST == 3 || NST == 4))
                       || (LONG_BIAS && R == 4 && (D == 32 || D == 16) && (NST == 3 || NST == 4))
-                      || (RB && QQ && NO_GATE && !K8 && R == 4 && D == 32 && NST == 4 && BT <= 4)
+                      || (RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && R == 4 && D == 32 && NST == 4 && BT <= 4)
                       || (K8 && Q8 && !GATED && !RB && !KEEP_KV && R == 4 && D == 32 && NST >= 5)
                       || (D == 16 && !K8 && !Q8 && !GATED && !RB && !KEEP_KV && R == 4),
                 "flash90 PIPE requires MIXED NST=4 TAIL_K=16, STREAM_HALF, LONG_BIAS, RB 2Q, STREAM_E8, or D=16");
@@ -1361,6 +1361,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   constexpr bool WRAP13 = LONG_BIAS && !K8 && BT == 13 && D == 32 && PIPE;
   constexpr bool MED4D = LONG_BIAS && !K8 && QQ && BT == 10 && D == 32 && PIPE;
   constexpr bool FIXQ = L::STREAM_HALF && QQ && NST == 4 && PIPE && (BT == 16 || BT == 22);
+  constexpr bool FIX4 = RB && QQ && NST == 4 && BT == 4 && PIPE && !MIXED && !LONG_BIAS && !KEEP_KV;
   // H100A d378f349: 6-stage streamed FP8 (panel=16 for 17/18 tiles, panel=20 for 21/22 tiles) cycles 4 slots + 2 dedicated tail slots.
   constexpr int panel = (NST == 6 && K8 && Q8 && !RB && !KEEP_KV && !GATED && !MIXED) ? BT : 0;
   static_assert(!panel || (K8 && (panel == 16 || panel == 20)));
@@ -1536,7 +1537,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   // are in shared memory before the one ahead of it is done
   if (wg == R) {                          // ---- the loads
     if constexpr (R == 5) { asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory"); }
-    else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && NO_GATE && !K8) || (PIPE && D == 16)) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
+    else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && BT <= 4) || (PIPE && D == 16)) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
     if ((tid & 127) == 0) {
       uint32_t u = 0, k = 0, bPhase = 0;
       int curCmb = -1;
@@ -1620,15 +1621,17 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
         if constexpr (QSLOTS == 2) issueQG(k + 1);
         auto prodTile = [&](int t) {
           const int s = WRAP13 ? (t % 3)
-                      : FIXQ ? (t & 3)
+                      : (FIXQ || FIX4) ? (t & 3)
                       : panel ? (t < panel ? (t & 3) : (t - panel + 4))
                       : fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % NST);
           const bool reuse = WRAP13 ? (t >= 3 || k > 0)
+                           : FIX4 ? (k > 0)
                            : FIXQ ? (t >= 4 || k > 0)
                            : panel ? (k > 0 || (t >= 4 && t < panel))
                            : fixed5 ? (k > 0) : fixed ? (k > 0 || (t >= 4 && t < 8)) : (u >= NST);
           if (reuse) {
             const uint32_t ph = WRAP13 ? ((uint32_t)(t / 3) + ((t % 3 == 0) ? k : 0u) - 1u)
+                              : FIX4 ? (k - 1u)
                               : FIXQ ? ((uint32_t)(t >> 2) + ((BT == 22 && (t & 3) >= 2) ? k : 0u) - 1u)
                               : panel ? ((t < panel ? ((uint32_t)(t >> 2) + k * (uint32_t)((panel >> 2) & 1)) : k) - 1u)
                               : fixed5 ? (k - 1u) : fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4)) : ((u / NST) - 1u);
@@ -1703,7 +1706,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
         } else if constexpr (WRAP13) {
 #pragma unroll
           for (int t = 0; t < 13; ++t) prodTile(t);
-        } else if constexpr (FIXQ) {
+        } else if constexpr (FIXQ || FIX4) {
 #pragma unroll
           for (int t = 0; t < BT; ++t) prodTile(t);
         } else {
@@ -1716,7 +1719,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   }
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
-  else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && NO_GATE && !K8) || (PIPE && D == 16)) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
+  else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && BT <= 4) || (PIPE && D == 16)) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
@@ -2254,10 +2257,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       auto loadQK = [&](int t, uint32_t uu, int sIn, uint32_t phIn, auto& S, auto width, auto lastTag) {
         constexpr int N = decltype(width)::value;
         constexpr int LAST_MODE = decltype(lastTag)::value;
-        const int s = (CARRY_SLOT || WRAP13 || FIXQ) ? sIn
+        const int s = (CARRY_SLOT || WRAP13 || FIXQ || FIX4) ? sIn
                     : panel ? (t < panel ? (t & 3) : (t - panel + 4))
                     : fixed ? (t == tailT ? 4 : (t & 3)) : (int)(uu % NST);
-        const uint32_t fullPh = (CARRY_SLOT || WRAP13 || FIXQ) ? phIn
+        const uint32_t fullPh = (CARRY_SLOT || WRAP13 || FIXQ || FIX4) ? phIn
                               : panel ? (t < panel ? ((uint32_t)(t >> 2) + k * (uint32_t)((panel >> 2) & 1)) : k)
                               : fixed5 ? k : fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (uu / NST);
         if constexpr (!RB) barWait(full + s, fullPh & 1u);
@@ -2351,7 +2354,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
 #pragma unroll
         for (int i = 0; i < N / 4; ++i) S[i] = carry[i];
         const int s = WRAP13 ? (t % 3)
-                    : FIXQ ? (t & 3)
+                    : (FIXQ || FIX4) ? (t & 3)
                     : CARRY_SLOT ? curS
                     : panel ? (t < panel ? (t & 3) : (t - panel + 4))
                     : fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % NST);
@@ -2546,6 +2549,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           if constexpr (WRAP13) {
             nxtS = (t + 1) % 3;
             nxtPh = ((uint32_t)((t + 1) / 3) + (((t + 1) % 3 == 0) ? k : 0u)) & 1u;
+          } else if constexpr (FIX4) {
+            nxtS = (t + 1) & 3;
+            nxtPh = k & 1u;
           } else if constexpr (FIXQ) {
             nxtS = (t + 1) & 3;
             nxtPh = ((uint32_t)((t + 1) >> 2) + ((BT == 22 && nxtS >= 2) ? k : 0u)) & 1u;
@@ -2598,6 +2604,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           stepPipe(t, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, F_NO, L_NO);
         stepPipe(11, std::integral_constant<int, BK>{}, std::integral_constant<int, LAST_W>{}, F_NO, L_YES);
         stepPipe(12, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, F_NO, L_NO);
+      } else if constexpr (FIX4) {
+        loadQK(0, 0u, 0, k & 1u, carry, std::integral_constant<int, BK>{}, L_NO);
+        wgWait0();
+        fenceR(carry);
+        stepPipe(0, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, F_YES, L_NO);
+        stepPipe(1, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, F_NO,  L_NO);
+        stepPipe(2, std::integral_constant<int, BK>{}, std::integral_constant<int, LAST_W>{}, F_NO, L_YES);
+        stepPipe(3, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, F_NO, L_NO);
       } else if constexpr (FIXQ) {
         loadQK(0, 0u, 0, 0u, carry, std::integral_constant<int, BK>{}, L_NO);
         wgWait0();
@@ -3913,6 +3927,30 @@ inline void shortBias200(const Params& p, unsigned blocks) {
   };
   if (s200Pipe >= 2 && use192sLevel2()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 24>{}); return; }
   if (s200Pipe >= 2 && use279Approx()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 25>{}); return; }
+  if (s200Pipe >= 2) go(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{});
+  else if (s200Pipe == 1) go(std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+  else go(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+}
+// 2Q Resident bias for 193..256 8-bit (4 tiles, e.g. L=200): K8+Q8, NST=4, BT=4, FIX4 unrolled t=0..3, BIG_PROD PIPE+EARLY_REL (100% bit-exact).
+template <int LAST>
+inline void shortBias200_8(const Params& p, unsigned blocks) {
+  static const int s200Pipe = getenv("AF3_FL_200_PIPE") ? atoi(getenv("AF3_FL_200_PIPE")) : 2;
+  auto go = [&](auto pipeTag, auto erelTag, auto efTag) {
+    constexpr bool usePipe = decltype(pipeTag)::value;
+    constexpr bool useErel = decltype(erelTag)::value;
+    constexpr int EF = decltype(efTag)::value;
+    using Layout = RBLay<4, 4, 32, true, true, true, true, false, 4, 0, false, false, false, false, 2, usePipe>;
+    static_assert(Layout::BYTES <= 232448, "flash90 shortBias200_8 smem");
+    auto kernel = flash90K<4, 4, half, 1, 32, true, true, true, true, false, false, LAST < BK, 4, false, 0, LAST, false, false, false, false, false, usePipe, true, EF, useErel>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  };
+  if (s200Pipe >= 2 && use192sLevel2()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 24>{}); return; }
+  if (s200Pipe >= 2 && use279Approx())  { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 25>{}); return; }
   if (s200Pipe >= 2) go(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{});
   else if (s200Pipe == 1) go(std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
   else go(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
@@ -10844,7 +10882,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
               if (nc <= sms && rg2 >= 1) {
-                resident(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+                const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+                static const bool s200Qq8 = !(getenv("AF3_FL_200_8_QQ") && !atoi(getenv("AF3_FL_200_8_QQ")));
+                if (s200Qq8 && sms >= 114 && heads == 4 && n >= 193 && n <= 256) {
+                  const int last = (n - 1) % BK + 1;
+                  if (last <= 16) shortBias200_8<16>(p, blocks);
+                  else if (last <= 32) shortBias200_8<32>(p, blocks);
+                  else if (last <= 48) shortBias200_8<48>(p, blocks);
+                  else shortBias200_8<BK>(p, blocks);
+                  continue;
+                }
+                resident(std::true_type{}, blocks);
                 continue;
               }
             }

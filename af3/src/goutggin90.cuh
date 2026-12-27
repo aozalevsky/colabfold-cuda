@@ -239,6 +239,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   using namespace tr90;
   constexpr bool SHARED_P = (!GO_E8 && RW == 3);
   constexpr bool QKV8 = K8 && Q8 && GO_E8 && K136 && HACC && KVRND;
+  // Reclaim 50 KB unused FP16-K136 weight space in QKV8 RW==3: give each WG disjoint 16 KB sP, sY, sX inside 231,552 B!
+  constexpr bool SEP_X = QKV8 && (RW == 3);
   using L = std::conditional_t<SHARED_P, LayGG3F16, LayGG_<RW>>;
   static_assert(RW == 2 || (K136 && FOLD && (GO_E8 || HACC)), "3-WG goutgGin90K requires K136 + FOLD + (GO_E8 || HACC)");
   constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
@@ -247,8 +249,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   uint8_t* sWg   = smem + L::WG_O;
   uint8_t* sWqkv = smem + L::WQKV_O;
   float*   sQkvSc = reinterpret_cast<float*>(sWqkv + 50176u);
-  uint8_t* sPAll = smem + (K136 ? L::K136_P_O : LayGG_<RW>::P_O);
-  uint8_t* sXYAll = smem + (K136 ? L::K136_XY_O : LayGG_<RW>::XY_O);
+  uint8_t* sPAll  = smem + (SEP_X ? 83968  : (K136 ? L::K136_P_O  : LayGG_<RW>::P_O));
+  uint8_t* sXYAll = smem + (SEP_X ? 133120 : (K136 ? L::K136_XY_O : LayGG_<RW>::XY_O));
   half*    sWb   = reinterpret_cast<half*>(smem + LayGG_<RW>::WB_O);
   float*   sGmG  = reinterpret_cast<float*>(smem + LayGG_<RW>::AF_O);
   float*   sBtG  = sGmG + 128;
@@ -344,6 +346,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   uint8_t* sP  = sPAll + cw * L::HTILE;
   uint8_t* sXY = sXYAll + cw * L::HTILE;
   const uint32_t sPu = su(sP), sXYu = su(sXY);
+  constexpr uint32_t SX_OFF = SEP_X ? 49152u : 0u;
   // (fable, even deal - tin90K's: launches of at most three rounds start warpgroup cw of block b at tile b + cw * grid, block counts differ
   // by at most one; 16-bit form at 200: 17.4 -> 16.1 ms a fold. AF3_GG_EVEN=0 keeps the block-major deal, which longer launches always use.
   // Three rounds, not two, since 12-20: the 16-bit form at 200 is 650 tiles (edge tiles in) on 264 slots = 2.46 rounds, where the
@@ -405,11 +408,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       barExpect(xFull + cw, 8192);
       if constexpr (EDGE) {
         if (isEdge) {
-          tma3LoadHint(sXYu, &p.mxEdge, xFull + cw, 0, b0, ar, xPol);
+          tma3LoadHint(sXYu + SX_OFF, &p.mxEdge, xFull + cw, 0, b0, ar, xPol);
           return;
         }
       }
-      tma3LoadHint(sXYu, &p.mx, xFull + cw, 0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+      tma3LoadHint(sXYu + SX_OFF, &p.mx, xFull + cw, 0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
       return;
     }
     barExpect(xFull + cw, L::HTILE);
@@ -417,12 +420,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if (isEdge) {
 #pragma unroll
         for (int sl = 0; sl < 2; ++sl)
-          tma3LoadHint(sXYu + sl * 8192u, &p.mxEdge, xFull + cw, 64 * sl, b0, ar, xPol);
+          tma3LoadHint(sXYu + SX_OFF + sl * 8192u, &p.mxEdge, xFull + cw, 64 * sl, b0, ar, xPol);
         return;
       }
     }
-    tma3LoadHint(sXYu,         &p.mx, xFull + cw,  0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
-    tma3LoadHint(sXYu + 8192u, &p.mx, xFull + cw, 64, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+    tma3LoadHint(sXYu + SX_OFF,         &p.mx, xFull + cw,  0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+    tma3LoadHint(sXYu + SX_OFF + 8192u, &p.mx, xFull + cw, 64, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
   };
   auto issueX = [&](int k) { issueXId(first + k * stride); };
 
@@ -672,7 +675,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if (p.x8) {
         uint32_t e0[8], e1[8];
         if constexpr (RW == 3) {
-          ldTile128E8Raw(e0, e1, sXYu, wiw, lane);
+          ldTile128E8Raw(e0, e1, sXYu + SX_OFF, wiw, lane);
+          if constexpr (SEP_X) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
         } else {
 #pragma unroll
           for (int c = 0; c < 8; ++c) { e0[c] = xr0[c]; e1[c] = xr1[c]; }
@@ -691,7 +695,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       } else {
         uint32_t x0l[16], x1l[16];
         if constexpr (RW == 3) {
-          ldTile128(x0l, x1l, sXYu, wiw, lane);
+          ldTile128(x0l, x1l, sXYu + SX_OFF, wiw, lane);
+          if constexpr (SEP_X) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
         } else {
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) { x0l[nb] = xr0[nb]; x1l[nb] = xr1[nb]; }
@@ -737,6 +742,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       wgFence();
       chainRS128e8(accA, go8, dwOut);
       wgCommit();
+      if constexpr (SEP_X) {
+        if (k + 1 < nIter) {
+          barSync(1 + cw);
+          if (issuer) issueX(k + 1);
+        }
+      }
       wgWait0();
       fenceF(accA);
 #pragma unroll
@@ -1130,8 +1141,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         int32_t accS[64];
         wgFence();
         ggChainS8_128(accS, ax8, dwQ); wgCommit();
+        if constexpr (SEP_X) {
+          if (issuer) {
+            asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            if (k + 1 < nIter) issueP(k + 1);
+          }
+          barSync(1 + cw);
+        }
         wgWait0();
-        epiStoreS8(std::integral_constant<int, 0>{}, accS, false, true);
+        epiStoreS8(std::integral_constant<int, 0>{}, accS, false, !SEP_X);
         wgFence();
         ggChainS8_128(accS, ax8, dwK); wgCommit();
         wgWait0();
@@ -1997,7 +2015,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
 
-    if (!pf && issuer && (DYN ? (tNxt < p.tiles) : (k + 1 < nIter))) {
+    if (!pf && !SEP_X && issuer && (DYN ? (tNxt < p.tiles) : (k + 1 < nIter))) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       if constexpr (SHARED_P) {
         if constexpr (DYN) issuePId(tNxt); else issueP(k + 1);
