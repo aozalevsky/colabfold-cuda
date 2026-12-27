@@ -4,6 +4,7 @@
 #include "tc8_90.cuh"
 #include "ctr16pp.cuh"   // the 193..208-row 16-bit contraction in ping-pong form (--ctr-pp)
 #include "ctr400s.cuh"   // the 400-row 16-bit contraction, 128 x 208 tiles (--ctr400)
+#include "tci8ck.cuh"    // late-block Active-Pivot Compact-K int8 contraction (AF3_TC_I8_CK)
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -751,6 +752,13 @@ inline float margin() { static const float v = getenv("AF3_TC_I8_MARGIN") ? (flo
 inline bool sayEnv() { static const bool v = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY")); return v; }
 inline int minN() { static const int v = getenv("AF3_TC_I8_MINN") ? atoi(getenv("AF3_TC_I8_MINN")) : 609; return v; }
 inline int convOnly() { static const int v = getenv("AF3_TC_I8_CONV") ? atoi(getenv("AF3_TC_I8_CONV")) : 0; return v; }
+// Late-block Active-Pivot Compact-K (tci8ck.cuh): 0 off (default, stock cuBLASLt), 1 Compact-K on slots
+// [ckSlotMin, 96) at mm >= ckMinN with dense cuBLASLt fallback, 2 dense exact tcFast256K128 comparison.
+inline int ckMode() { static const int v = getenv("AF3_TC_I8_CK") ? atoi(getenv("AF3_TC_I8_CK")) : 0; return v; }
+inline float ckRho() { static const float v = getenv("AF3_TC_I8_CK_RHO") ? (float)atof(getenv("AF3_TC_I8_CK_RHO")) : 0.95f; return v; }
+inline int ckSlotMin() { static const int v = getenv("AF3_TC_I8_CK_SLOT") ? atoi(getenv("AF3_TC_I8_CK_SLOT")) : 72; return v; }
+inline int ckMinN() { static const int v = getenv("AF3_TC_I8_CK_MINN") ? atoi(getenv("AF3_TC_I8_CK_MINN")) : 1280; return v; }
+inline bool ckSay() { static const bool v = getenv("AF3_TC_I8_CK_SAY") && atoi(getenv("AF3_TC_I8_CK_SAY")); return v; }
 struct SiteBits { uint32_t w[(S + 31) / 32]; };
 struct State {
   float *scA = nullptr, *scB = nullptr, *rD = nullptr;     // [S][CH]
@@ -777,12 +785,16 @@ inline void beginFold(bool inTrunk, int lastPass, int n) {
   s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0;
   // (the frozen site scale: rangeD is in its units. A fold of fewer than three passes has no int8 pass: it keeps today's capture)
   s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= 2 && n >= minN();     // (below minN nothing is allocated or armed)
-  if (s.fold) ensure();
+  if (s.fold) {
+    ensure();
+    if (ckMode() > 0 && hopperKernels()) tci8ck::prepareFold(STREAM);
+  }
 }
 inline void endFold() {
   static const bool say = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY"));
   auto& s = st();
   if (say && s.fold) fprintf(stderr, "tci8: %ld int8 contraction launches from the host (a captured pass counts once), %ld sites measured\n", s.calls, s.sites);
+  if (ckSay() && ckMode() > 0 && s.fold) tci8ck::printStats(STREAM);
   s.fold = false;
 }
 // (af3.cu: pass 1 runs eagerly and measures, the captured pass is pass 2)
@@ -1118,7 +1130,12 @@ inline void contract(int np, size_t cs, int C, const void* a, const void* b, voi
   const Plan* pl = plan(lt, np, cs, C, m);
   if (!pl || !site(slot)) { fprintf(stderr, "tci8::contract without a plan or outside its predicate (slot %d)\n", slot); lfExit(1); }
   if (convPlanes) { conv(a8, C, cs, scaleA(slot), false, 1u + 2u * (uint32_t)slot); conv(b8, C, cs, scaleB(slot), false, 2u + 2u * (uint32_t)slot); }
-  CB(cublasLtMatmul(lt, pl->op, s.alphaLt + slot, b, pl->l, a, pl->l, s.alphaLt + S, p, pl->l, p, pl->l, &pl->algo, nullptr, 0, STREAM));
+  const int mm = m > 0 ? m : np;
+  const int ck = ckMode();
+  const bool ckEligible = ck > 0 && hopperKernels() && slot >= ckSlotMin() && slot < 96 && mm >= ckMinN();
+  if (!ckEligible || !tci8ck::launch(np, cs, C, mm, a, b, p, s.alphaLt + slot, ckRho(), ck == 2, ckSay(), STREAM)) {
+    CB(cublasLtMatmul(lt, pl->op, s.alphaLt + slot, b, pl->l, a, pl->l, s.alphaLt + S, p, pl->l, p, pl->l, &pl->algo, nullptr, 0, STREAM));
+  }
   if (convD) conv(p, C, cs, rangeD(slot), true);
   ++s.calls;
 }
