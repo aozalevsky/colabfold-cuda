@@ -6,9 +6,10 @@
 // 228 KiB MaxShared carveout + Hopper PDL).
 //
 // For each 128x256 output tile, the producer warp ranks BK=128 pivot blocks by s_k = ||A_ik|| * max(||B_j0k||, ||B_j1k||)
-// via a warp bitonic sort and executes only the top energy-carrying pivots whose cumulative score reaches rho * sum(s_k).
-// Callers gate this to sparse late Pairformer blocks (b36..b47, slots 72..95, mm >= 1280) in 8-bit level 2 (--approx=2,
-// pass >= 2), with dense cuBLASLt fallback for all other slots, widths, or unsupported shapes (and rho <= 0 or rho >= 1).
+// via a warp bitonic sort and executes only the top pivots whose cumulative score reaches rho * sum(s_k) (fraction of
+// the sampled score). Callers gate this to sparse late Pairformer blocks (b36..b47, slots 72..95, mm >= 1280) in 8-bit
+// level 2 (--approx=2, pass >= 2), with dense cuBLASLt fallback for all other slots, widths, or unsupported shapes
+// (and rho <= 0 or rho >= 1).
 //
 // Declaration-only by default (included by tricontract.cuh); define TCI8CK_IMPL in fp8pair.cu to emit the device unit
 // without touching af3.cu's SASS or warp-split partition layout.
@@ -33,6 +34,7 @@ void printStats(cudaStream_t stream);
 #ifdef TCI8CK_IMPL
 #include <cuda.h>
 #include <array>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 
@@ -127,9 +129,10 @@ __device__ __forceinline__ uint16_t packS8Pair(float v0, float v1) {
   return (uint16_t)((i0 & 0xff) | ((i1 & 0xff) << 8));
 }
 
+template <int MAX_K>
 __device__ __forceinline__ void warpBitonicSortDesc(float& val, int& idx, int lane) {
 #pragma unroll
-  for (int k = 2; k <= 32; k <<= 1) {
+  for (int k = 2; k <= MAX_K; k <<= 1) {
     const bool asc = ((lane & k) != 0);
 #pragma unroll
     for (int j = k >> 1; j > 0; j >>= 1) {
@@ -153,12 +156,25 @@ __device__ __forceinline__ uint32_t warpSelectCompactK(float sVal, int lane, int
   if (sumE <= 0.0f) return 0u;
   float sv = (lane < NK) ? sVal : -1.0f;
   int idx = lane;
-  warpBitonicSortDesc(sv, idx, lane);
-  float pref = (sv > 0.0f) ? sv : 0.0f;
+  float pref = 0.0f;
+  if (NK <= 16) {
+    // Low half [0..15] is sorted descending after k=16 while upper half [16..31] stays -1;
+    // omit the k=32 merge (5 compare/exchanges) and prefix offset 16 (verified exact for mm <= 2048).
+    warpBitonicSortDesc<16>(sv, idx, lane);
+    pref = (sv > 0.0f) ? sv : 0.0f;
 #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const float up = __shfl_up_sync(0xffffffffu, pref, off);
-    if (lane >= off) pref += up;
+    for (int off = 1; off < 16; off <<= 1) {
+      const float up = __shfl_up_sync(0xffffffffu, pref, off);
+      if (lane >= off) pref += up;
+    }
+  } else {
+    warpBitonicSortDesc<32>(sv, idx, lane);
+    pref = (sv > 0.0f) ? sv : 0.0f;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const float up = __shfl_up_sync(0xffffffffu, pref, off);
+      if (lane >= off) pref += up;
+    }
   }
   const float prevPref = pref - ((sv > 0.0f) ? sv : 0.0f);
   const float target = rho * sumE;
@@ -488,6 +504,7 @@ __global__ void __launch_bounds__(384, 1) tcFast256K128(const __grid_constant__ 
 #endif
 }
 
+static constexpr int MAX_DEVS = 32;
 struct Arena {
   float *normA = nullptr, *normB = nullptr;
   unsigned int* dCnt = nullptr;
@@ -495,37 +512,48 @@ struct Arena {
   int sms = 0;
   bool ready = false;
 };
-static thread_local Arena G;
+static thread_local Arena G[MAX_DEVS];
 
-static bool ensureArena() {
-  if (G.ready) return true;
+static Arena* curArena() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEVS) return nullptr;
+  return &G[dev];
+}
+
+static Arena* ensureArena() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEVS) return nullptr;
+  Arena& a = G[dev];
+  if (a.ready) return &a;
   // Capacity for C=128 up to mm=4096 (NM=32, NK128=32 -> 131,072 floats = 512 KiB each, 1 MiB total).
   constexpr size_t kNormBytes = (size_t)128 * 32 * 32 * sizeof(float);
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return false;
-  if (cudaDeviceGetAttribute(&G.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || G.sms <= 0) return false;
-  if (cudaMalloc(&G.normA, kNormBytes) != cudaSuccess ||
-      cudaMalloc(&G.normB, kNormBytes) != cudaSuccess ||
-      cudaMalloc(&G.dCnt, sizeof(unsigned int)) != cudaSuccess ||
-      cudaMalloc(&G.dStats, 4 * sizeof(unsigned long long)) != cudaSuccess) {
-    cudaFree(G.normA); cudaFree(G.normB); cudaFree(G.dCnt); cudaFree(G.dStats);
-    G = {};
-    return false;
+  if (cudaDeviceGetAttribute(&a.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || a.sms <= 0) return nullptr;
+  if (cudaMalloc(&a.normA, kNormBytes) != cudaSuccess ||
+      cudaMalloc(&a.normB, kNormBytes) != cudaSuccess ||
+      cudaMalloc(&a.dCnt, sizeof(unsigned int)) != cudaSuccess ||
+      cudaMalloc(&a.dStats, 4 * sizeof(unsigned long long)) != cudaSuccess) {
+    cudaFree(a.normA); cudaFree(a.normB); cudaFree(a.dCnt); cudaFree(a.dStats);
+    a = {};
+    return nullptr;
   }
   if (cudaFuncSetAttribute(tcFast256K128, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM128) != cudaSuccess ||
       cudaFuncSetAttribute(tcFast256K128, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess ||
       cudaFuncSetAttribute(fastNorms512K128, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
-    cudaFree(G.normA); cudaFree(G.normB); cudaFree(G.dCnt); cudaFree(G.dStats);
-    G = {};
-    return false;
+    cudaFree(a.normA); cudaFree(a.normB); cudaFree(a.dCnt); cudaFree(a.dStats);
+    a = {};
+    return nullptr;
   }
-  cudaMemset(G.dStats, 0, 4 * sizeof(unsigned long long));
-  G.ready = true;
-  return true;
+  if (cudaMemset(a.dStats, 0, 4 * sizeof(unsigned long long)) != cudaSuccess) {
+    cudaFree(a.normA); cudaFree(a.normB); cudaFree(a.dCnt); cudaFree(a.dStats);
+    a = {};
+    return nullptr;
+  }
+  a.ready = true;
+  return &a;
 }
 
 template <typename Fn, typename... Args>
-static inline void pdlLaunch(Fn fn, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+static inline cudaError_t pdlLaunch(Fn fn, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;
@@ -536,19 +564,28 @@ static inline void pdlLaunch(Fn fn, dim3 grid, dim3 block, size_t smem, cudaStre
   attr.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  cudaLaunchKernelEx(&cfg, fn, args...);
+  return cudaLaunchKernelEx(&cfg, fn, args...);
+}
+
+static inline void checkCuda(cudaError_t err, const char* what) {
+  if (err != cudaSuccess) {
+    fprintf(stderr, "tci8ck: %s failed: %s\n", what, cudaGetErrorString(err));
+    std::exit(1);
+  }
 }
 
 }  // namespace detail
 
 void prepareFold(cudaStream_t stream) {
-  if (!detail::ensureArena()) return;
-  cudaMemsetAsync(detail::G.dStats, 0, 4 * sizeof(unsigned long long), stream);
+  detail::Arena* a = detail::ensureArena();
+  if (!a) return;
+  detail::checkCuda(cudaMemsetAsync(a->dStats, 0, 4 * sizeof(unsigned long long), stream), "prepareFold dStats memset");
 }
 
 bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void* p,
             const float* alphaPtr, float rho, bool denseOnly, bool wantStats, cudaStream_t stream) {
-  if (!detail::G.ready || C != 128 || mm <= 0 || mm > np) return false;
+  detail::Arena* ar = detail::curArena();
+  if (!ar || !ar->ready || C != 128 || mm <= 0 || mm > np) return false;
   if (!denseOnly && !(rho > 0.0f && rho < 1.0f)) return false;
   if (((np | mm) & 15) != 0 || (cs & 15) != 0) return false;
   if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15u) != 0) return false;
@@ -568,18 +605,20 @@ bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void
   }
 
   if (denseOnly) {
-    cudaMemsetAsync(detail::G.dCnt, 0, sizeof(unsigned int), stream);
+    detail::checkCuda(cudaMemsetAsync(ar->dCnt, 0, sizeof(unsigned int), stream), "counter memset");
   } else {
-    detail::pdlLaunch(detail::fastNorms512K128, dim3(C * 4), dim3(256), 0, stream,
-                      reinterpret_cast<const int8_t*>(a), reinterpret_cast<const int8_t*>(b),
-                      detail::G.normA, detail::G.normB, detail::G.dCnt, np, cs, mm, NM, NK128);
+    detail::checkCuda(
+        detail::pdlLaunch(detail::fastNorms512K128, dim3(C * 4), dim3(256), 0, stream,
+                          reinterpret_cast<const int8_t*>(a), reinterpret_cast<const int8_t*>(b),
+                          ar->normA, ar->normB, ar->dCnt, np, cs, mm, NM, NK128),
+        "fastNorms512K128 launch");
   }
 
-  pr.normA = detail::G.normA;
-  pr.normB = detail::G.normB;
+  pr.normA = ar->normA;
+  pr.normB = ar->normB;
   pr.alphaPtr = alphaPtr;
-  pr.counter = detail::G.dCnt;
-  pr.dStats = wantStats ? detail::G.dStats : nullptr;
+  pr.counter = ar->dCnt;
+  pr.dStats = wantStats ? ar->dStats : nullptr;
   pr.mm = mm;
   pr.NM = NM;
   pr.NN = NN;
@@ -589,15 +628,20 @@ bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void
   pr.denseOnly = denseOnly ? 1 : 0;
   pr.rho = rho;
 
-  detail::pdlLaunch(detail::tcFast256K128, dim3(detail::G.sms), dim3(384), detail::SMEM128, stream, pr);
+  detail::checkCuda(
+      detail::pdlLaunch(detail::tcFast256K128, dim3(ar->sms), dim3(384), detail::SMEM128, stream, pr),
+      "tcFast256K128 launch");
   return true;
 }
 
 void printStats(cudaStream_t stream) {
-  if (!detail::G.ready || !detail::G.dStats) return;
+  detail::Arena* ar = detail::curArena();
+  if (!ar || !ar->ready || !ar->dStats) return;
   unsigned long long h[4] = {};
-  cudaMemcpyAsync(h, detail::G.dStats, sizeof(h), cudaMemcpyDeviceToHost, stream);
-  cudaStreamSynchronize(stream);
+  if (cudaMemcpyAsync(h, ar->dStats, sizeof(h), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+      cudaStreamSynchronize(stream) != cudaSuccess) {
+    return;
+  }
   if (h[0] > 0) {
     fprintf(stderr, "tci8ck: tiles=%llu zero=%llu (%.1f%%) | K128=%llu kept=%llu (skip=%.1f%%)\n",
             h[0], h[1], 100.0 * (double)h[1] / (double)h[0],
