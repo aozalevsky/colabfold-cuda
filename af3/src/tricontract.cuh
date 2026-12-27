@@ -787,7 +787,7 @@ inline void beginFold(bool inTrunk, int lastPass, int n) {
   s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= 2 && n >= minN();     // (below minN nothing is allocated or armed)
   if (s.fold) {
     ensure();
-    if (ckMode() > 0 && hopperKernels()) tci8ck::prepareFold(STREAM);
+    if (ckMode() > 0 && hopperKernels()) CK(tci8ck::prepareFold(STREAM));
   }
 }
 inline void endFold() {
@@ -1133,7 +1133,9 @@ inline void contract(int np, size_t cs, int C, const void* a, const void* b, voi
   const int mm = m > 0 ? m : np;
   const int ck = ckMode();
   const bool ckEligible = ck > 0 && hopperKernels() && slot >= ckSlotMin() && slot < 96 && mm >= ckMinN();
-  if (!ckEligible || !tci8ck::launch(np, cs, C, mm, a, b, p, s.alphaLt + slot, ckRho(), ck == 2, ckSay(), STREAM)) {
+  bool ckHandled = false;
+  if (ckEligible) CK(tci8ck::launch(np, cs, C, mm, a, b, p, s.alphaLt + slot, ckRho(), ck == 2, ckSay(), STREAM, &ckHandled));
+  if (!ckHandled) {
     CB(cublasLtMatmul(lt, pl->op, s.alphaLt + slot, b, pl->l, a, pl->l, s.alphaLt + S, p, pl->l, p, pl->l, &pl->algo, nullptr, 0, STREAM));
   }
   if (convD) conv(p, C, cs, rangeD(slot), true);

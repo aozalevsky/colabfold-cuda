@@ -19,13 +19,15 @@
 #include <cuda_runtime.h>
 
 namespace tci8ck {
-// Allocate persistent thread-local GPU workspace and configure kernel attributes before CUDA Graph capture.
-void prepareFold(cudaStream_t stream);
+// Allocate persistent per-device thread-local GPU workspace and configure kernel attributes before CUDA Graph capture.
+cudaError_t prepareFold(cudaStream_t stream);
 
 // Launch late-block Compact-K (denseOnly=false, 0 < rho < 1) or bit-exact dense s8 comparison (denseOnly=true).
-// Returns false on any unsupported shape/alignment/arch so the caller falls back cleanly to dense cuBLASLt.
-bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void* p,
-            const float* alphaPtr, float rho, bool denseOnly, bool wantStats, cudaStream_t stream);
+// Sets handled=false on any unsupported shape/alignment/arch so the caller falls back cleanly to dense cuBLASLt,
+// and returns cudaError_t explicitly so the caller routes CUDA launch errors through its standard CK()/lfExit path.
+cudaError_t launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void* p,
+                   const float* alphaPtr, float rho, bool denseOnly, bool wantStats, cudaStream_t stream,
+                   bool* handled);
 
 // Print per-fold Compact-K tile and K-block skip statistics (when AF3_TC_I8_CK_SAY=1).
 void printStats(cudaStream_t stream);
@@ -34,7 +36,6 @@ void printStats(cudaStream_t stream);
 #ifdef TCI8CK_IMPL
 #include <cuda.h>
 #include <array>
-#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 
@@ -567,33 +568,28 @@ static inline cudaError_t pdlLaunch(Fn fn, dim3 grid, dim3 block, size_t smem, c
   return cudaLaunchKernelEx(&cfg, fn, args...);
 }
 
-static inline void checkCuda(cudaError_t err, const char* what) {
-  if (err != cudaSuccess) {
-    fprintf(stderr, "tci8ck: %s failed: %s\n", what, cudaGetErrorString(err));
-    std::exit(1);
-  }
-}
-
 }  // namespace detail
 
-void prepareFold(cudaStream_t stream) {
+cudaError_t prepareFold(cudaStream_t stream) {
   detail::Arena* a = detail::ensureArena();
-  if (!a) return;
-  detail::checkCuda(cudaMemsetAsync(a->dStats, 0, 4 * sizeof(unsigned long long), stream), "prepareFold dStats memset");
+  if (!a) return cudaSuccess;
+  return cudaMemsetAsync(a->dStats, 0, 4 * sizeof(unsigned long long), stream);
 }
 
-bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void* p,
-            const float* alphaPtr, float rho, bool denseOnly, bool wantStats, cudaStream_t stream) {
+cudaError_t launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void* p,
+                   const float* alphaPtr, float rho, bool denseOnly, bool wantStats, cudaStream_t stream,
+                   bool* handled) {
+  if (handled) *handled = false;
   detail::Arena* ar = detail::curArena();
-  if (!ar || !ar->ready || C != 128 || mm <= 0 || mm > np) return false;
-  if (!denseOnly && !(rho > 0.0f && rho < 1.0f)) return false;
-  if (((np | mm) & 15) != 0 || (cs & 15) != 0) return false;
-  if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15u) != 0) return false;
+  if (!ar || !ar->ready || C != 128 || mm <= 0 || mm > np) return cudaSuccess;
+  if (!denseOnly && !(rho > 0.0f && rho < 1.0f)) return cudaSuccess;
+  if (((np | mm) & 15) != 0 || (cs & 15) != 0) return cudaSuccess;
+  if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15u) != 0) return cudaSuccess;
 
   const int NM = (mm + 127) / 128;
   const int NN = (mm + 255) / 256;
   const int NK128 = (mm + 127) / 128;
-  if (NK128 <= 0 || NK128 > 32) return false;
+  if (NK128 <= 0 || NK128 > 32) return cudaSuccess;
 
   const std::array<uint64_t, 3> dims = {(uint64_t)mm, (uint64_t)mm, (uint64_t)C};
   const std::array<uint64_t, 2> str = {(uint64_t)np, (uint64_t)cs};
@@ -601,18 +597,18 @@ bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void
   if (!detail::makeMap3(pr.ma, CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B) ||
       !detail::makeMap3(pr.mb, CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, {128, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B) ||
       !detail::makeMap3(pr.mp, CU_TENSOR_MAP_DATA_TYPE_UINT8, p, dims, str, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) {
-    return false;
+    return cudaSuccess;
   }
 
+  cudaError_t err = cudaSuccess;
   if (denseOnly) {
-    detail::checkCuda(cudaMemsetAsync(ar->dCnt, 0, sizeof(unsigned int), stream), "counter memset");
+    err = cudaMemsetAsync(ar->dCnt, 0, sizeof(unsigned int), stream);
   } else {
-    detail::checkCuda(
-        detail::pdlLaunch(detail::fastNorms512K128, dim3(C * 4), dim3(256), 0, stream,
-                          reinterpret_cast<const int8_t*>(a), reinterpret_cast<const int8_t*>(b),
-                          ar->normA, ar->normB, ar->dCnt, np, cs, mm, NM, NK128),
-        "fastNorms512K128 launch");
+    err = detail::pdlLaunch(detail::fastNorms512K128, dim3(C * 4), dim3(256), 0, stream,
+                            reinterpret_cast<const int8_t*>(a), reinterpret_cast<const int8_t*>(b),
+                            ar->normA, ar->normB, ar->dCnt, np, cs, mm, NM, NK128);
   }
+  if (err != cudaSuccess) return err;
 
   pr.normA = ar->normA;
   pr.normB = ar->normB;
@@ -628,10 +624,10 @@ bool launch(int np, size_t cs, int C, int mm, const void* a, const void* b, void
   pr.denseOnly = denseOnly ? 1 : 0;
   pr.rho = rho;
 
-  detail::checkCuda(
-      detail::pdlLaunch(detail::tcFast256K128, dim3(ar->sms), dim3(384), detail::SMEM128, stream, pr),
-      "tcFast256K128 launch");
-  return true;
+  err = detail::pdlLaunch(detail::tcFast256K128, dim3(ar->sms), dim3(384), detail::SMEM128, stream, pr);
+  if (err != cudaSuccess) return err;
+  if (handled) *handled = true;
+  return cudaSuccess;
 }
 
 void printStats(cudaStream_t stream) {
