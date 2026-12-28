@@ -399,7 +399,11 @@ struct Trunk {
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
   bool tomaCoarse = false;             // alternating-pass 2:1 Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK)
   bool tomaRetire = false;             // retire trtoma.* private scratch right after the last coarse unpool
-  std::vector<uint8_t> tomaExtraKeep1; // Pass-0 distogram interface/pocket 1:1 promoted residues (AF3_TRUNK_TOMA_IFACE)
+  bool tomaRan = false;                // set by runTrunk when a planned coarse pass actually executed
+  bool tomaIfacePromoted = false;      // whether Pass-0 distogram interface/pocket promotion updated tomaGrp0/1
+  std::vector<uint8_t> tomaKeep1;      // fixed 1:1 protection mask built once per fold by tomaBaseKeep1
+  std::vector<uint8_t> tomaNonProt;    // non-protein live token mask built once per fold alongside tomaKeep1
+  std::vector<int> tomaGrp0, tomaGrp1; // finalized 2:1 grouping cached once and reused across coarse passes
   int* msaRows; float* deletion;
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
   // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
@@ -5988,28 +5992,26 @@ inline void tomaBaseKeep1(int n, std::vector<uint8_t>& keep1, std::vector<uint8_
     }
   }
 }
-// Build 2:1 contiguous same-chain standard protein groups for Trunk-ToMA (--toma).
+// Build 2:1 contiguous same-chain standard protein groups from a precomputed base keep1 mask in O(N).
 // Preserves ligands, DNA, RNA, modified/covalently-bonded/masked tokens, Pass-0 interface/pocket residues,
 // chain boundaries, and odd tails 1:1.
-inline int tomaPlanGroups(int n, std::vector<int>& grpTok0, std::vector<int>& grpTok1,
-                          const std::vector<uint8_t>* extraKeep1 = nullptr) {
-  const int* asym = M.has("batch.features.asymId") ? M.i("batch.features.asymId")
-                  : (M.has("batch.asymId") ? M.i("batch.asymId") : nullptr);
-  const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
-  std::vector<uint8_t> keep1;
-  tomaBaseKeep1(n, keep1);
-  if (extraKeep1 && (int)extraKeep1->size() == n) {
-    for (int i = 0; i < n; ++i) if ((*extraKeep1)[i]) keep1[i] = 1;
-  }
+inline int tomaPlanGroupsFromKeep1(int n, const std::vector<uint8_t>& baseKeep1,
+                                   const std::vector<uint8_t>* extraKeep1,
+                                   const int* asym, const int* resIdx,
+                                   std::vector<int>& grpTok0, std::vector<int>& grpTok1) {
+  const bool hasExtra = extraKeep1 && (int)extraKeep1->size() == n;
+  auto isKeep1 = [&](int i) -> bool {
+    return baseKeep1[i] != 0 || (hasExtra && (*extraKeep1)[i] != 0);
+  };
   grpTok0.clear(); grpTok1.clear();
   grpTok0.reserve(n); grpTok1.reserve(n);
   for (int i = 0; i < n; ) {
-    if (keep1[i]) {
+    if (isKeep1(i)) {
       grpTok0.push_back(i); grpTok1.push_back(-1);
       ++i; continue;
     }
     int segEnd = i + 1;
-    while (segEnd < n && !keep1[segEnd] &&
+    while (segEnd < n && !isKeep1(segEnd) &&
            (!asym || asym[segEnd] == asym[i]) &&
            (!resIdx || resIdx[segEnd] == resIdx[segEnd - 1] + 1)) ++segEnd;
     int p = i;
@@ -6035,22 +6037,34 @@ inline bool tomaEligibleShape(int n, int m, int C, int Cs, bool p16) {
   return roomFor(need, { "trtoma.pairC", "trtoma.singleC", "trtoma.singleC0",
                          "trtoma.pmaskC", "trtoma.smaskC", "trtoma.g0", "trtoma.g1" });
 }
+// Shared runtime eligibility check used by both af3.cu (before selecting coarse vs full-pass triP8 schedule)
+// and runTrunk (before executing coarse Pairformer blocks) so low-memory fallback uses the full-pass schedule.
+inline bool tomaCanRunNow(const Trunk& t) {
+  const int m = (int)t.tomaGrp0.size();
+  const size_t pairs = (size_t)t.n * t.n;
+  if (m <= 0 || m >= t.n || (int)t.tomaGrp1.size() != m) return false;
+  if (sharded(t) || M.flag("trunk.dialect.parallelPairformer") || shortPair(pairs, t.C)) return false;
+  if (!M.has("trunk.pairformerBlocks.0.singleChannels")) return false;
+  return tomaEligibleShape(t.n, m, t.C, t.Cs, t.p16);
+}
 // Pass-0 Adaptive Interface & Pocket Protection (AF3_TRUNK_TOMA_IFACE default 1):
 // After full-res Pass 0, projects inter-chain protein-protein pairs (asym[i] != asym[j]) and protein-nonprotein
 // strips through trunk.distogram (~0.01-0.2 ms once on Pass 0; 0 ms on single-chain monomers) to compute per-residue
-// max P(d < 12 A), promoting top interface/pocket residues (+-1 same-chain neighbors) to 1:1 via t.tomaExtraKeep1.
+// max P(d < 12 A), promoting top interface/pocket residues (+-1 same-chain neighbors) to 1:1 and caching the
+// finalized 2:1 grouping in t.tomaGrp0/1 for all coarse passes without rescanning bond matrices.
 inline void tomaComputePocket(Trunk& t) {
   static const int ifaceEnv = getenv("AF3_TRUNK_TOMA_IFACE") ? atoi(getenv("AF3_TRUNK_TOMA_IFACE")) : 1;
   if (ifaceEnv <= 0) return;
   if (!M.has("trunk.distogram.bins") || !M.has("trunk.distogram.halfLogits")) return;
   const int n = t.n;
+  if ((int)t.tomaKeep1.size() != n || (int)t.tomaNonProt.size() != n) return;
   const int* asym = M.has("batch.features.asymId") ? M.i("batch.features.asymId")
                   : (M.has("batch.asymId") ? M.i("batch.asymId") : nullptr);
   const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
   const float* seqM = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
   const size_t seqMLen = seqM ? M.at("batch.seqMask").length : 0;
-  std::vector<uint8_t> keep1, nonProt;
-  tomaBaseKeep1(n, keep1, &nonProt);
+  const std::vector<uint8_t>& keep1 = t.tomaKeep1;
+  const std::vector<uint8_t>& nonProt = t.tomaNonProt;
   std::vector<int> protIdx, ligIdx;
   protIdx.reserve(n); ligIdx.reserve(n);
   for (int i = 0; i < n; ++i) {
@@ -6136,8 +6150,8 @@ inline void tomaComputePocket(Trunk& t) {
   for (int i = 0; i < nProt; ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return hScore[a] > hScore[b]; });
 
-  std::vector<int> g0, g1;
-  const int mBase = tomaPlanGroups(n, g0, g1, nullptr);
+  const int mBase = (int)t.tomaGrp0.size();
+  std::vector<int> bestG0 = t.tomaGrp0, bestG1 = t.tomaGrp1, candG0, candG1;
   std::vector<uint8_t> bestExtra(n, 0), candExtra(n, 0);
   int coreUsed = 0, promotedTotal = 0, mBest = mBase;
   float minSelP = 0.f;
@@ -6154,15 +6168,21 @@ inline void tomaComputePocket(Trunk& t) {
           (!asym || asym[tok + d] == asym[tok]) &&
           (!resIdx || resIdx[tok + d] == resIdx[tok] + d)) candExtra[tok + d] = 1;
     }
-    const int m0 = tomaPlanGroups(n, g0, g1, &candExtra);
+    const int m0 = tomaPlanGroupsFromKeep1(n, keep1, &candExtra, asym, resIdx, candG0, candG1);
     if (!tomaEligibleShape(n, m0, t.C, t.Cs, t.p16)) break;
     bestExtra.swap(candExtra);
+    bestG0.swap(candG0);
+    bestG1.swap(candG1);
     ++coreUsed;
     minSelP = hScore[idx];
     mBest = m0;
   }
   for (int i = 0; i < n; ++i) if (bestExtra[i]) ++promotedTotal;
-  if (promotedTotal > 0) t.tomaExtraKeep1 = std::move(bestExtra);
+  if (promotedTotal > 0) {
+    t.tomaGrp0 = std::move(bestG0);
+    t.tomaGrp1 = std::move(bestG1);
+    t.tomaIfacePromoted = true;
+  }
   if (tomaSay) {
     const float maxP = order.empty() ? 0.f : hScore[order[0]];
     fprintf(stderr, "trtoma-iface: n=%d prot=%d nonprot=%d groups=%d nearBins=%d/%d core=%d/%d promoted=%d maxP=%.3f minSelP=%.3f m=%d->%d\n",
@@ -6292,89 +6312,87 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // Alternating-pass 2:1 contiguous same-chain Pairformer coarsening (--toma, default passes 1 & 3):
   // pools standard consecutive protein residue pairs into M ~ N/2 coarse tokens, keeping ligands/DNA/RNA/modified/
   // covalently-bonded/masked tokens, chain boundaries, and Pass-0 distogram interface/pocket residues 1:1, then
-  // restores full-resolution pair/single via merged-group diagonal-protected reversible residual unpool.
-  const bool tomaRun = t.tomaCoarse && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
-                       !tight && !shortPair(pairs, t.C) && blocks_ > 0;
+  // restores full-resolution pair/single via merged-group diagonal-protected residual unpooling.
+  t.tomaRan = false;
+  const bool tomaRun = t.tomaCoarse && !tight && blocks_ > 0 && tomaCanRunNow(t);
   if (tomaRun) {
     const int n = t.n;
-    static LF_TLS std::vector<int> grpTok0, grpTok1;
-    const int m = tomaPlanGroups(n, grpTok0, grpTok1, t.tomaExtraKeep1.empty() ? nullptr : &t.tomaExtraKeep1);
+    const int m = (int)t.tomaGrp0.size();
     static const bool tomaSay = getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY"));
     static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
-    if (tomaEligibleShape(n, m, t.C, t.Cs, t.p16)) {
-      if (tomaSay) fprintf(stderr, "trtoma: pass %d n=%d->m=%d blocks=0..%d iface=%d\n",
-                           t.pass - 1, n, m, blocks_, t.tomaExtraKeep1.empty() ? 0 : 1);
+    if (tomaSay) fprintf(stderr, "trtoma: pass %d n=%d->m=%d blocks=0..%d iface=%d\n",
+                         t.pass - 1, n, m, blocks_, t.tomaIfacePromoted ? 1 : 0);
+    gout90::FUSE_TIN8 = {};
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    tin90::stLateFlush();
+    singleTrackJoin();
+
+    int* dG0 = scratchNamed<int>("trtoma.g0", (size_t)m);
+    int* dG1 = scratchNamed<int>("trtoma.g1", (size_t)m);
+    CK(cudaMemcpyAsync(dG0, t.tomaGrp0.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dG1, t.tomaGrp1.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    const size_t cPairBytes = (size_t)m * m * t.C * (t.p16 ? 2 : 4);
+    float* pairC = reinterpret_cast<float*>(scratchNamed<char>("trtoma.pairC", cPairBytes));
+    float* singleC = scratchNamed<float>("trtoma.singleC", (size_t)m * t.Cs);
+    float* singleC0 = scratchNamed<float>("trtoma.singleC0", (size_t)m * t.Cs);
+    float* pairMaskC = scratchNamed<float>("trtoma.pmaskC", (size_t)m * m);
+    float* seqMaskC = scratchNamed<float>("trtoma.smaskC", (size_t)m);
+
+    trtoma::launchPool(t.p16, t.pair, t.single, t.pairMask, t.seqMask,
+                       pairC, singleC, singleC0, pairMaskC, seqMaskC,
+                       dG0, dG1, n, m, t.C, t.Cs, STREAM);
+    {
+      struct KeyMultGuard {
+        bool pTriKeyReady, pTriKeyFusedReady, pTriKeyPass;
+        KeyMultGuard()
+          : pTriKeyReady(fl90::TRI_KEY_PLAN.ready), pTriKeyFusedReady(fl90::TRI_KEY_PLAN.fusedReady),
+            pTriKeyPass(fl90::TRI_KEY_PASS) {
+          // Never double-merge 4:1 TriangleAttention keys inside 2:1 coarse Pairformer blocks.
+          fl90::TRI_KEY_PLAN.ready = false;
+          fl90::TRI_KEY_PLAN.fusedReady = false;
+          fl90::TRI_KEY_PASS = false;
+          fl90::TRI_KEY_FUSED_IRREG = nullptr;
+          fl90::TRI_KEY_FUSED_NIRREG = 0;
+        }
+        ~KeyMultGuard() {
+          fl90::TRI_KEY_PLAN.ready = pTriKeyReady;
+          fl90::TRI_KEY_PLAN.fusedReady = pTriKeyFusedReady;
+          fl90::TRI_KEY_PASS = pTriKeyPass;
+          fl90::TRI_KEY_FUSED_IRREG = nullptr;
+          fl90::TRI_KEY_FUSED_NIRREG = 0;
+        }
+      } kmGuard;
+      for (; k < blocks_; ++k) {
+        if (k == fl90::PV_BLK_SAFE && !fl90::PV_HACC_OFF && PAIR16) {
+          const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+          fl90::PV_HACC_OFF = true;
+          pairUpdates<T>(pairC, pairMaskC, m, t.C, B, t.swap, t.divide, 4, false);
+          fl90::PV_HACC_OFF = false;
+          scheduleSingleTrack<T>(pairC, singleC, seqMaskC, m, t.C, t.Cs, B, nullptr);
+          continue;
+        }
+        const bool was = fl90::CONF_LAST_BLOCK;
+        fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && m > guardN && !fp8TriHopper() && lfmath::allowApprox2());
+        if (k == fl90::PV_BLK_LOOK && pairformerBlockLookedAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs, k, t.swap, t.divide, false)) {
+          fl90::CONF_LAST_BLOCK = was;
+          continue;
+        }
+        const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
+        const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+        COV_BLOCK = k;
+        pairformerBlockAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs,
+                             "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, nextB);
+        COV_BLOCK = -1;
+        fl90::CONF_LAST_BLOCK = was;
+      }
       gout90::FUSE_TIN8 = {};
       if (tin90::LNH.want) tin90::lnhStandalone();
       tin90::stLateFlush();
       singleTrackJoin();
-
-      int* dG0 = scratchNamed<int>("trtoma.g0", (size_t)m);
-      int* dG1 = scratchNamed<int>("trtoma.g1", (size_t)m);
-      CK(cudaMemcpyAsync(dG0, grpTok0.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(dG1, grpTok1.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      const size_t cPairBytes = (size_t)m * m * t.C * (t.p16 ? 2 : 4);
-      float* pairC = reinterpret_cast<float*>(scratchNamed<char>("trtoma.pairC", cPairBytes));
-      float* singleC = scratchNamed<float>("trtoma.singleC", (size_t)m * t.Cs);
-      float* singleC0 = scratchNamed<float>("trtoma.singleC0", (size_t)m * t.Cs);
-      float* pairMaskC = scratchNamed<float>("trtoma.pmaskC", (size_t)m * m);
-      float* seqMaskC = scratchNamed<float>("trtoma.smaskC", (size_t)m);
-
-      trtoma::launchPool(t.p16, t.pair, t.single, t.pairMask, t.seqMask,
-                         pairC, singleC, singleC0, pairMaskC, seqMaskC,
-                         dG0, dG1, n, m, t.C, t.Cs, STREAM);
-      {
-        struct KeyMultGuard {
-          bool pTriKeyReady, pTriKeyFusedReady, pTriKeyPass;
-          KeyMultGuard()
-            : pTriKeyReady(fl90::TRI_KEY_PLAN.ready), pTriKeyFusedReady(fl90::TRI_KEY_PLAN.fusedReady),
-              pTriKeyPass(fl90::TRI_KEY_PASS) {
-            // Never double-merge 4:1 TriangleAttention keys inside 2:1 coarse Pairformer blocks.
-            fl90::TRI_KEY_PLAN.ready = false;
-            fl90::TRI_KEY_PLAN.fusedReady = false;
-            fl90::TRI_KEY_PASS = false;
-            fl90::TRI_KEY_FUSED_IRREG = nullptr;
-            fl90::TRI_KEY_FUSED_NIRREG = 0;
-          }
-          ~KeyMultGuard() {
-            fl90::TRI_KEY_PLAN.ready = pTriKeyReady;
-            fl90::TRI_KEY_PLAN.fusedReady = pTriKeyFusedReady;
-            fl90::TRI_KEY_PASS = pTriKeyPass;
-            fl90::TRI_KEY_FUSED_IRREG = nullptr;
-            fl90::TRI_KEY_FUSED_NIRREG = 0;
-          }
-        } kmGuard;
-        for (; k < blocks_; ++k) {
-          if (k == fl90::PV_BLK_SAFE && !fl90::PV_HACC_OFF && PAIR16) {
-            const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
-            fl90::PV_HACC_OFF = true;
-            pairUpdates<T>(pairC, pairMaskC, m, t.C, B, t.swap, t.divide, 4, false);
-            fl90::PV_HACC_OFF = false;
-            scheduleSingleTrack<T>(pairC, singleC, seqMaskC, m, t.C, t.Cs, B, nullptr);
-            continue;
-          }
-          const bool was = fl90::CONF_LAST_BLOCK;
-          fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && m > guardN && !fp8TriHopper() && lfmath::allowApprox2());
-          if (k == fl90::PV_BLK_LOOK && pairformerBlockLookedAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs, k, t.swap, t.divide, false)) {
-            fl90::CONF_LAST_BLOCK = was;
-            continue;
-          }
-          const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
-          const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
-          COV_BLOCK = k;
-          pairformerBlockAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs,
-                               "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, nextB);
-          COV_BLOCK = -1;
-          fl90::CONF_LAST_BLOCK = was;
-        }
-        gout90::FUSE_TIN8 = {};
-        if (tin90::LNH.want) tin90::lnhStandalone();
-        tin90::stLateFlush();
-        singleTrackJoin();
-      }
-      trtoma::launchUnpool(t.p16, t.pair, t.single, pairC, singleC, singleC0,
-                           dG0, dG1, n, m, t.C, t.Cs, STREAM);
     }
+    trtoma::launchUnpool(t.p16, t.pair, t.single, pairC, singleC, singleC0,
+                         dG0, dG1, n, m, t.C, t.Cs, STREAM);
+    t.tomaRan = true;
   }
   if (t.tomaRetire) retirePrivateScratch("trtoma.");
   if constexpr (std::is_same_v<T, half>) {

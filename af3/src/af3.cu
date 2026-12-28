@@ -926,7 +926,9 @@ static int foldMain(int argc, char** argv) {
     // where AlphaFold 3's are passes after the first: the page's 3 is chai-lab's own default of 3 passes
     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
     if (tapContacts) TAP().reserve(lastPass + 1, (size_t)t.n * t.n);
+    int pocketAfterPass = -1;
     auto afterPass = [&](int pass) {
+      if (pass == pocketAfterPass && !trunkRedo && !pvRedo) tomaComputePocket(t);
       if (!tapContacts) return;
       int bins = (int)M.meta("trunk.distogram.bins");
       size_t pairs = (size_t)t.n * t.n;
@@ -983,12 +985,18 @@ static int foldMain(int argc, char** argv) {
     if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
     t.tomaCoarse = false;
     t.tomaRetire = false;
-    t.tomaExtraKeep1.clear();
+    t.tomaRan = false;
+    t.tomaIfacePromoted = false;
+    t.tomaKeep1.clear();
+    t.tomaNonProt.clear();
+    t.tomaGrp0.clear();
+    t.tomaGrp1.clear();
     const uint32_t tomaMask = [&]() -> uint32_t {
       static const int tomaMinN = getenv("AF3_TRUNK_TOMA_MINN") ? atoi(getenv("AF3_TRUNK_TOMA_MINN")) : 200;
       // Strictly gated behind --toma (lfmath::allowToma()) so default runs stay 100% bit-identical.
       if (!fast || !lfmath::allowToma() || fl90::PV_HACC_OFF || sharded(t) || recycleTolerance > 0 ||
           M.flag("trunk.dialect.parallelPairformer") || M.has("trunk.pairMixerBlocks.0.singleChannels") ||
+          !M.has("trunk.pairformerBlocks.0.singleChannels") ||
           shortPair(pairs, t.C) || t.n < tomaMinN || lastPass < 2) return 0u;
       const char* em = getenv("AF3_TRUNK_TOMA_MASK");
       // Default 0x0A: alternating odd passes p=1, 3 (Pass 0 full + full repair pass p=2 + full tail p=4..lastPass).
@@ -997,27 +1005,35 @@ static int foldMain(int argc, char** argv) {
       const uint32_t keep = (maxBit >= 31 ? ~0u : ((1u << (maxBit + 1)) - 1u)) & ~1u;   // Pass 0 & lastPass always full
       const uint32_t eff = mask & keep;
       if (!eff) return 0u;
-      std::vector<int> g0, g1;
-      const int m0 = tomaPlanGroups(t.n, g0, g1, nullptr);
-      if (!tomaEligibleShape(t.n, m0, t.C, t.Cs, t.p16)) return 0u;
+      // Build fixed protection mask once per fold (avoids repeated N^2 bond-matrix scans) and cache base grouping.
+      tomaBaseKeep1(t.n, t.tomaKeep1, &t.tomaNonProt);
+      const int* asym = M.has("batch.features.asymId") ? M.i("batch.features.asymId")
+                      : (M.has("batch.asymId") ? M.i("batch.asymId") : nullptr);
+      const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
+      tomaPlanGroupsFromKeep1(t.n, t.tomaKeep1, nullptr, asym, resIdx, t.tomaGrp0, t.tomaGrp1);
+      if (!tomaCanRunNow(t)) {
+        t.tomaKeep1.clear(); t.tomaNonProt.clear(); t.tomaGrp0.clear(); t.tomaGrp1.clear();
+        return 0u;
+      }
       return eff;
     }();
     if (tomaMask) { ++TRUNK_FOLD_GEN; TRUNK_FULL_N = t.n; geomEnter(t.n); }
     else { TRUNK_FULL_N = 0; }
-    int firstCoarse = -1, lastCoarse = -1, coarseCount = 0;
+    int firstCoarse = -1, lastCoarse = -1, tomaPlanned = 0, tomaExecuted = 0;
     for (int p = 0; p <= lastPass; ++p)
       if (unsigned(p) < 32u && ((tomaMask >> p) & 1u)) {
         if (firstCoarse < 0) firstCoarse = p;
         lastCoarse = p;
-        ++coarseCount;
+        ++tomaPlanned;
       }
-    const int pocketAfterPass = (firstCoarse > 0) ? (firstCoarse - 1) : -1;
-    const int fullLastIdx = std::max(0, lastPass - coarseCount);
+    pocketAfterPass = (firstCoarse > 0) ? (firstCoarse - 1) : -1;
+    const int fullLastIdx = std::max(0, lastPass - tomaPlanned);
     const bool triP8Elig = !proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
     triP8BeginFold(triP8Elig, fullLastIdx, t.n);
     int fullPassIdx = 0;
     auto resetTomaOnAbort = [&]() {
-      t.tomaCoarse = false; t.tomaRetire = false; t.tomaExtraKeep1.clear();
+      t.tomaCoarse = false; t.tomaRetire = false; t.tomaRan = false; t.tomaIfacePromoted = false;
+      t.tomaKeep1.clear(); t.tomaNonProt.clear(); t.tomaGrp0.clear(); t.tomaGrp1.clear();
       TRUNK_FULL_N = 0;
       if (tomaMask) retirePrivateScratch("trtoma.");
     };
@@ -1376,9 +1392,16 @@ static int foldMain(int argc, char** argv) {
           if (t.msaLateS < 256) recycledEagerly = false;
         }
       }
-      const bool tomaNow = unsigned(pass) < 32u && (((tomaMask >> pass) & 1u) != 0u);
+      const bool tomaPlannedNow = unsigned(pass) < 32u && (((tomaMask >> pass) & 1u) != 0u);
+      const bool tomaNow = tomaPlannedNow && tomaCanRunNow(t);
+      if (tomaPlannedNow && !tomaNow) {
+        if (getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY")))
+          fprintf(stderr, "trtoma: pass %d fallback to full-res (n=%d m=%zu)\n", pass, t.n, t.tomaGrp0.size());
+        if (pass == lastCoarse && tomaExecuted > 0) retirePrivateScratch("trtoma.");
+      }
       t.tomaCoarse = tomaNow;
       t.tomaRetire = tomaNow && (pass == lastCoarse);
+      t.tomaRan = false;
       opm0::pass(t, pass, lastPass);    // (fable #894: a first pass forgets an earlier run's kept update; the last pass keeps none)
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       int p8Pass = -1;
@@ -1411,14 +1434,16 @@ static int foldMain(int argc, char** argv) {
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
         if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
         if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
-        if (pass == pocketAfterPass && !trunkRedo && !pvRedo) tomaComputePocket(t);
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // Interleaved coarse pass (pass > 0, tomaNow): always runs eagerly without destroying an existing full-N trunkGraph
       // or clearing Pass-0 SCRATCH_ASKED; re-zeros full-N triangle plane padding before the next captured graph replay.
       if (tomaNow) {
         recyclePass();
-        rezeroTriPlanesAfterCoarse(t.n);
+        if (t.tomaRan) {
+          ++tomaExecuted;
+          rezeroTriPlanesAfterCoarse(t.n);
+        }
         if (pass == 1 && pass < lastPass && earlyLook && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
         afterPass(pass); if (converged(pass)) break; continue;
       }
@@ -1442,7 +1467,6 @@ static int foldMain(int argc, char** argv) {
         // (Fable, y663 kras5 16a2: a job can hit in pass 1 too, after the safe pass 0; found here, not after the last pass)
         if (pass == 1 && pass < lastPass && earlyLook && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
         if (rollLook && pass >= 2 && skipLateGraph) fl90::pvRollArm(pass);
-        if (pass == pocketAfterPass && !trunkRedo && !pvRedo) tomaComputePocket(t);
         afterPass(pass); if (converged(pass)) break; continue;
       }
       bool justCaptured = false;
@@ -1501,9 +1525,10 @@ static int foldMain(int argc, char** argv) {
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       if (rollLook) fl90::pvRollArm(pass);
-      if (pass == pocketAfterPass && !trunkRedo && !pvRedo) tomaComputePocket(t);
       afterPass(pass); if (converged(pass)) break;
     }
+    if (tomaMask && getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY")))
+      fprintf(stderr, "trtoma-summary: planned=%d executed=%d n=%d m=%zu\n", tomaPlanned, tomaExecuted, t.n, t.tomaGrp0.size());
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
     resetTomaOnAbort();

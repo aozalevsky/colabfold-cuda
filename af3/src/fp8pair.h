@@ -39,7 +39,7 @@ namespace trtoma {
 // Alternating-pass 2:1 contiguous same-chain Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK default 0x0A):
 // pools full-resolution pair/single/masks into coarse buffers (no pairC0 needed: unpoolPairK recomputes the exact
 // 00,01,10,11 mean rounded once through PT from unmodified full-resolution pair), and unpools back via merged-group
-// diagonal-protected reversible residual delta (skips g == h when grpTok1[g] >= 0; updates singleton diagonals cleanly).
+// diagonal-protected residual unpooling (skips g == h when grpTok1[g] >= 0; updates singleton diagonals cleanly).
 void launchPool(bool pair16, const float* pair, const float* single, const float* pairMask, const float* seqMask,
                 float* pairC, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
                 const int* grpTok0, const int* grpTok1, int n, int m, int C, int Cs, cudaStream_t stream);
