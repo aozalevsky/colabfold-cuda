@@ -1112,7 +1112,7 @@ inline LF_TLS ConfTomaPlan CONF_TOMA_PLAN;
 inline int confTomaPlan(int n) {
   ConfTomaPlan& p = CONF_TOMA_PLAN;
   p.n = n; p.nm = n; p.gs.clear(); p.gl.clear(); p.t2m.assign(n, 0);
-  const int g = confTomaGroup();
+  const int g = confTomaGroupFor(n);
   if (g <= 1 || !lfmath::allowToma() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
   const int C = (int)M.meta("confidence.pairChannels");
@@ -1242,7 +1242,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int nB = n; float* pairB = pair; float* singleB = single; const float* pairMaskB = pairMask; const float* seqMaskB = seqMask;
   int *ctGs = nullptr, *ctGl = nullptr, *ctT2m = nullptr; float *ctPm0 = nullptr, *ctSm0 = nullptr;
   if (!reembed && p16 && C == 128 && confTomaPlan(n) != n) {
-    const int g = confTomaGroup();
+    const int g = confTomaGroupFor(n);
     const std::vector<int>& hGs = CONF_TOMA_PLAN.gs; const std::vector<int>& hGl = CONF_TOMA_PLAN.gl; const std::vector<int>& hT2m = CONF_TOMA_PLAN.t2m;
     const int nm = CONF_TOMA_PLAN.nm;
     {

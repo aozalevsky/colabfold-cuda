@@ -1,6 +1,6 @@
 // Atom-ToMA: high-noise (~8:1) polymer atom-to-residue coarsening across AtomEncoder (3 blks) + AtomDecoder (3 blks).
 // Standard multi-atom protein residues with a live unmasked CA anchor collapse to 1 coarse atom (CA static conditioning
-// + residue-centroid noisy 3D coordinates) on high-noise steps (levels[step-1] >= AF3_ATOM_TOMA_SIGMA, default 256 A).
+// + residue-centroid noisy 3D coordinates) on high-noise steps (levels[step-1] >= AF3_ATOM_TOMA_SIGMA, default 128 A under --toma).
 // Ligands, DNA, RNA, modified residues, covalently bonded residues, and residues with missing/masked CA stay 1:1.
 // Decoding broadcasts the coarse update into denoiseOutK / eulerMaskLnStepK, whose native skip = 256 / (sigma^2 + 256)
 // performs exact Wiener local shrinkage unpooling before the remaining full-atom 1:1 steps restore exact stereochemistry.
@@ -80,7 +80,7 @@ inline bool identity() {
   return v;
 }
 
-// Default ON under --approx=2 (AF3_ATOM_TOMA=0 bit-exact off; AF3_ATOM_TOMA_ID=1 enables 1:1 identity verification).
+// Default ON within --approx=2 --toma (AF3_ATOM_TOMA=0 bit-exact off; AF3_ATOM_TOMA_ID=1 enables 1:1 identity verification).
 inline int modeEnv() {
   static const int v = getenv("AF3_ATOM_TOMA") ? atoi(getenv("AF3_ATOM_TOMA")) : 1;
   return v;
@@ -94,7 +94,7 @@ inline bool align4() {
 inline double sigma() {
   static const double v = [] {
     const char* s = getenv("AF3_ATOM_TOMA_SIGMA");
-    if (!s || !*s) return 256.0;
+    if (!s || !*s) return 128.0;
     char* end = nullptr;
     const double x = strtod(s, &end);
     if (end == s) return 256.0;

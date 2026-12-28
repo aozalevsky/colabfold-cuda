@@ -3039,17 +3039,19 @@ __device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
 }
 // (#1174v2, ChatGPT 1-FMA exact-zero/symmetric-endpoint s8 bit-trimming for 8a2 tci8 contraction):
 // T=2^t (t=2/3/4 -> 6/5/4-bit s8), A=256-2T, B=1536-A/2, OR disjoint (dS>>(4*m))&[0..T-1] into B,
-// single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609); AF3_I8_TRIM=0 off.
+// single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609).
+// Default OFF since C338 (AF3_I8_TRIM=2 AF3_TRUNK_COARSE_I8=4 restores prior schedule): AZ-AGY Stage 5B + Claude natural screen
+// showed T=4/T=2 trimming drove ~74-78% pass-4 / ~36-43% pass-9 TriMult residual error and +0.0728 DockQ recovery on 4 affected interfaces.
 inline int i8TrimMode() {
   if (!lfmath::allowApprox2()) return 0;
   static const int m = [] {
     const char* e = getenv("AF3_I8_TRIM");
-    int v = e ? atoi(e) : 2;   // (2 since 12-27: T = 3 lost .002 lDDT on natural 1,400-token inputs, T = 2 half of that at +.1..2 pct of the trunk)
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   static const int mc = [] {
     const char* e = getenv("AF3_TRUNK_COARSE_I8");
-    int v = (e && *e) ? atoi(e) : 4;
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   return lfmath::TRUNK_COARSE ? mc : m;
@@ -3408,8 +3410,8 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
-// fable #1222 (opt-in AF3_CONF_TOMA=g): the confidence head's pair blocks on merged tokens. A second pair length inside one
-// process: the zero-once padding caches (tin90 / tout90) forget whenever the length changes. Off (default): nothing runs.
+// fable #1222: the confidence head's pair blocks on merged tokens, active within --approx=2 --toma (2 below 577, 3 from 577;
+// AF3_CONF_TOMA=g overrides at all lengths, 0 off). A second pair length inside one process forgets zero-once padding caches.
 inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
@@ -3417,6 +3419,14 @@ inline int confTomaGroup() {
   if (!lfmath::allowToma()) return 0;
   static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2;
   return v;
+}
+// (fable #1222, group by length: from 577 tokens the head runs on groups of three - the head's time falls by a further third to a half there,
+// agreement with the full head is one notch looser than with groups of two, coordinates are unchanged. Below 577 groups of two: at 400 tokens
+// three buys no time. AF3_CONF_TOMA=g: that group at every length.)
+inline int confTomaGroupFor(int n) {
+  const int g = confTomaGroup();
+  if (g <= 1 || getenv("AF3_CONF_TOMA")) return g;
+  return n >= 577 ? 3 : 2;
 }
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;

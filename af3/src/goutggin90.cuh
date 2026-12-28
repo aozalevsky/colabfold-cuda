@@ -238,10 +238,24 @@ TR90_DEVI void ggChainRS136h(uint32_t (&acc)[32], uint32_t (&ab)[2], const uint3
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false, int RW = 2, bool KVRND = false, bool HACC = false, bool QPK16 = false, bool TK = false>   // (#1229) TK: the fused merged-key store (level 3 only) compiled in
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false, int RW = 2, bool KVRND = false, bool HACC = false, bool QPK16 = false, bool TK = false, int CF = 0>   // (#1229) TK: the fused merged-key store (level 3 only) compiled in
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
+  // (#1230) CF = 1: the layout switches of a plain-tile launch as literals (200 tokens, 8-bit: trunk -.33 pct; the transposed forms of
+  // 400-1,400 tokens and the 16-bit forms gained nothing and keep reading p). Same arithmetic, same bytes; ggCf() is the host's test
+  const bool cf_swap = CF ? false : p.swap;
+  const bool cf_prePair = CF ? true : p.prePair;
+  const bool cf_evenDeal = CF ? true : p.evenDeal;
+  const bool cf_tt = CF ? false : p.tt;
+  const bool cf_tto = CF ? false : p.tto;
+  const bool cf_v8t = CF ? false : p.v8t;
+  const bool cf_v8only = CF ? false : p.v8only;
+  const bool cf_kv8p = CF ? false : p.kv8p;
+  const bool cf_k8tOn = CF ? false : p.k8tOn;
+  const bool cf_blk32kOn = CF ? false : p.blk32kOn;
+  const bool cf_blk32kOnly = CF ? false : p.blk32kOnly;
+
   constexpr bool SHARED_P = (!GO_E8 && RW == 3);
   constexpr bool QKV8 = K8 && Q8 && GO_E8 && K136 && HACC && KVRND;
   // Reclaim 50 KB unused FP16-K136 weight space in QKV8 RW==3: give each WG disjoint 16 KB sP, sY, sX inside 231,552 B!
@@ -344,7 +358,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     }
   }
   __syncthreads();
-  if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
+  if (!cf_prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
   constexpr bool HACC8  = HACC && (K8 && Q8 && GO_E8 && K136);
   constexpr bool HACC16 = HACC && (!K8 && !Q8 && !GO_E8);
@@ -359,10 +373,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   // tiles and arithmetic. GH200 16a2 200 warm trunk R10 136.66 -> 135.63 ms, 190 / 203 -0.9 / -1.2 ms, 216..320 level at 3, 4 or 6)
   constexpr int EVEN_ROUNDS = 3;
   const int stride = (int)gridDim.x * L::RW;
-  const int first = (p.evenDeal && p.tiles <= EVEN_ROUNDS * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
+  const int first = (cf_evenDeal && p.tiles <= EVEN_ROUNDS * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
-  const uint32_t tcDiv = (!EDGE && p.tto) ? (uint32_t)p.n : (uint32_t)p.tilesRow;
+  const uint32_t tcDiv = (!EDGE && cf_tto) ? (uint32_t)p.n : (uint32_t)p.tilesRow;
   const uint32_t tcMul = (!GO_E8) ? (0xffffffffu / tcDiv) : 0u;
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
     if constexpr (EDGE) {
@@ -386,7 +400,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       q = ut / tcDiv; r = ut - q * tcDiv;
     }
     isEdge = false;
-    if (p.tto) { ar = (int)r; b0 = (int)q * 64; }
+    if (cf_tto) { ar = (int)r; b0 = (int)q * 64; }
     else { ar = (int)q; b0 = (int)r * 64; }
   };
   auto tileCoords = [&](int k, int& ar, int& b0, bool& isEdge) {
@@ -402,7 +416,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
     for (int sl = 0; sl < 2; ++sl)
       asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                   :: "r"(sPu + sl * 8192u), "l"(mpMap), "r"(su(pFull + cw)), "r"(64 * sl), "r"(p.tt ? ar : b0), "r"(p.tt ? b0 : ar) : "memory");
+                   :: "r"(sPu + sl * 8192u), "l"(mpMap), "r"(su(pFull + cw)), "r"(64 * sl), "r"(cf_tt ? ar : b0), "r"(cf_tt ? b0 : ar) : "memory");
   };
   auto issueP = [&](int k) { issuePId(first + k * stride); };
   const uint64_t xPol = goutL2Pol(p.xProp), pOutPol = goutPairOutPol(p.pOutProp, p.pOutFrac), qkvPol = goutL2Pol(p.qkvProp);
@@ -417,7 +431,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           return;
         }
       }
-      tma3LoadHint(sXYu + SX_OFF, &p.mx, xFull + cw, 0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+      tma3LoadHint(sXYu + SX_OFF, &p.mx, xFull + cw, 0, cf_tt ? ar : ar * p.n + b0, cf_tt ? b0 : 0, xPol);
       return;
     }
     barExpect(xFull + cw, L::HTILE);
@@ -429,8 +443,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         return;
       }
     }
-    tma3LoadHint(sXYu + SX_OFF,         &p.mx, xFull + cw,  0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
-    tma3LoadHint(sXYu + SX_OFF + 8192u, &p.mx, xFull + cw, 64, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+    tma3LoadHint(sXYu + SX_OFF,         &p.mx, xFull + cw,  0, cf_tt ? ar : ar * p.n + b0, cf_tt ? b0 : 0, xPol);
+    tma3LoadHint(sXYu + SX_OFF + 8192u, &p.mx, xFull + cw, 64, cf_tt ? ar : ar * p.n + b0, cf_tt ? b0 : 0, xPol);
   };
   auto issueX = [&](int k) { issueXId(first + k * stride); };
 
@@ -446,11 +460,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   int tCur = 0;
   if constexpr (DYN) {
     tCur = claimTile(cw);
-    if (issuer && tCur < p.tiles) { issuePId(tCur); if (!p.prePair && !SHARED_P) issueXId(tCur); }
-    if (p.prePair && tCur >= p.tiles) { PDL_WAIT(); PDL_TRIGGER(); }
+    if (issuer && tCur < p.tiles) { issuePId(tCur); if (!cf_prePair && !SHARED_P) issueXId(tCur); }
+    if (cf_prePair && tCur >= p.tiles) { PDL_WAIT(); PDL_TRIGGER(); }
   } else {
-    if (issuer && nIter > 0) { issueP(0); if (!p.prePair && !SHARED_P) issueX(0); }
-    if (p.prePair && nIter == 0) { PDL_WAIT(); PDL_TRIGGER(); }
+    if (issuer && nIter > 0) { issueP(0); if (!cf_prePair && !SHARED_P) issueX(0); }
+    if (cf_prePair && nIter == 0) { PDL_WAIT(); PDL_TRIGGER(); }
   }
   barWait(wBar, 0);
 
@@ -502,7 +516,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if constexpr (SHARED_P) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
-        if (issuer && !(p.prePair && k == 0)) {
+        if (issuer && !(cf_prePair && k == 0)) {
           if constexpr (DYN) issueXId(tCur); else issueX(k);
         }
       }
@@ -588,7 +602,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       chainRS128(accA, af, dwG);
     }
     wgCommit();
-    if (p.prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) { if constexpr (DYN) issueXId(tCur); else issueX(0); } }
+    if (cf_prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) { if constexpr (DYN) issueXId(tCur); else issueX(0); } }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
     if (pf && k > 0) {
       if constexpr (!GO_E8) {
@@ -830,7 +844,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if constexpr (EDGE) { if (isEdge) mpMap = &p.mpEdge; }
 #pragma unroll
       for (int sl = 0; sl < 2; ++sl)
-        tma3StoreHint(mpMap, sPu + sl * 8192u, 64 * sl, p.tt ? ar : b0, p.tt ? b0 : ar, pOutPol);
+        tma3StoreHint(mpMap, sPu + sl * 8192u, 64 * sl, cf_tt ? ar : b0, cf_tt ? b0 : ar, pOutPol);
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
 
@@ -983,7 +997,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           const uint32_t sw = (uint32_t)(rl & 7);
           const bool pkQ = (blk == 0) && p.qPk;
           const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
-          const bool k8t = (blk == 1) && p.v8t && p.k8tOn && !(EDGE && isEdge), skipOld = k8t && p.v8only;
+          const bool k8t = (blk == 1) && cf_v8t && cf_k8tOn && !(EDGE && isEdge), skipOld = k8t && cf_v8only;
           if (!skipOld) {
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
@@ -1011,13 +1025,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
               } else {
                 if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                           :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-                else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                           :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+                else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
               }
             } else {
               if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             if constexpr (DYN) {
@@ -1037,7 +1051,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
               barSync(1 + cw);
             }
-            const int tkSlot = (TK && (p.kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
+            const int tkSlot = (TK && (cf_kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
             if (tkSlot >= 0 && p.tkG == 8) {
               const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
@@ -1119,7 +1133,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
               barSync(1 + cw);
               if (issuer) {
-                if (p.kv8p) {
+                if (cf_kv8p) {
                   const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : (b0 / 64);
                   const int z = (ar >> 2) * p.k8tT + tOut, r = ar & 3;
                   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -1134,13 +1148,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         } else {
           // blk == 2 (V): v8Direct 1-PRMT 0x5140 + stmatrix.x4.trans; else f16 V fallback
-          const bool v8Direct = !EDGE && (p.v8t && p.v8only);
+          const bool v8Direct = !EDGE && (cf_v8t && cf_v8only);
           if (v8Direct) {
             const uint8_t kr = p.kvrnd8;
             const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
             const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
             const uint32_t ysA = su(Ys);
-            const int tkSlot = (TK && (p.kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
+            const int tkSlot = (TK && (cf_kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
             if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
               for (int grp = 0; grp < 4; ++grp) {
@@ -1235,7 +1249,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
               barSync(1 + cw);
               if (issuer) {
-                if (p.kv8p) {
+                if (cf_kv8p) {
                   const int tOut = (tkSlot != -1000000) ? (-1 - tkSlot) : (b0 / 64);
                   const int z = (ar >> 2) * p.k8tT + tOut, r = ar & 3;
                   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -1275,12 +1289,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                     }
                   }
                 } else {
-                  tma3StoreHint(&p.mo, su(Ys),         256, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-                  tma3StoreHint(&p.mo, su(Ys) + 8192u, 320, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                  tma3StoreHint(&p.mo, su(Ys),         256, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+                  tma3StoreHint(&p.mo, su(Ys) + 8192u, 320, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
                 }
               } else {
-                tma3StoreHint(&p.mo, su(Ys),         256, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-                tma3StoreHint(&p.mo, su(Ys) + 8192u, 320, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                tma3StoreHint(&p.mo, su(Ys),         256, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+                tma3StoreHint(&p.mo, su(Ys) + 8192u, 320, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
@@ -1343,11 +1357,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int bbB  = bbA + 8;
         if (rowA < p.n) {
           if (bbA < p.n) {
-            const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+            const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
             p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half((float)abS[0] * (invA * bSc));
           }
           if (bbB < p.n) {
-            const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+            const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
             p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half((float)abS[2] * (invB * bSc));
           }
         }
@@ -1443,11 +1457,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const int bbB  = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
-          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
         }
         if (bbB < p.n) {
-          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myB);
         }
       }
@@ -1493,11 +1507,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const int bbB  = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
-          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
         }
         if (bbB < p.n) {
-          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myB);
         }
       }
@@ -1517,7 +1531,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const uint32_t sw = (uint32_t)(rl & 7);
             const bool pkQ = blk == 0 && p.qPk;   // (fable #664b: [head][pos][32], 32-byte swizzle)
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
-        const bool k8t = blk == 1 && p.v8t && p.k8tOn && !(EDGE && isEdge), skipOld = k8t && p.v8only;
+        const bool k8t = blk == 1 && cf_v8t && cf_k8tOn && !(EDGE && isEdge), skipOld = k8t && cf_v8only;
         if (!skipOld) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -1541,13 +1555,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               }
             } else {
               { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol); }
             }
           } else {
             { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol); }
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           if constexpr (DYN) {
@@ -1578,7 +1592,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + cw);
           if (issuer) {
-            if (p.kv8p) {
+            if (cf_kv8p) {
               const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
               asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                            :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
@@ -1600,9 +1614,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       };
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
-      const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
-      const bool v8Direct = !EDGE && (blk == 2 && p.v8t && p.v8only);
-      const bool skipOld16 = (b32k && p.blk32kOnly) || v8Direct;
+      const bool b32k = !K8 && (blk == 1 || blk == 2) && cf_blk32kOn && !(EDGE && isEdge);
+      const bool v8Direct = !EDGE && (blk == 2 && cf_v8t && cf_v8only);
+      const bool skipOld16 = (b32k && cf_blk32kOnly) || v8Direct;
       if (!skipOld16) {
         if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
           const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
@@ -1626,7 +1640,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         if (issuer) {
           if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
             asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                         :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0) : "memory");
+                         :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0) : "memory");
           } else if constexpr (EDGE) {
             if (isEdge) {
 #pragma unroll
@@ -1637,12 +1651,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
               }
             } else {
-              if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-              if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              if (!(blk == 2 && cf_v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+              if (!(blk == 2 && cf_v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
             }
           } else {
-            if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-            if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+            if (!(blk == 2 && cf_v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+            if (!(blk == 2 && cf_v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           if constexpr (DYN) {
@@ -1758,7 +1772,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
         if (issuer) {
-          if (p.kv8p) {
+          if (cf_kv8p) {
             const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
             asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                          :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
@@ -1768,7 +1782,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
-      } else if (!EDGE && blk == 2 && p.v8t) {
+      } else if (!EDGE && blk == 2 && cf_v8t) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
 #pragma unroll
@@ -1805,7 +1819,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
         if (issuer) {
-          if (p.kv8p) {
+          if (cf_kv8p) {
             const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
             asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                          :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
@@ -1834,7 +1848,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             const uint32_t sw = (uint32_t)(rl & 7);
             const bool pkQ = blk == 0 && p.qPk;   // (fable #664b: [head][pos][32], 32-byte swizzle)
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
-            const bool k8t = blk == 1 && p.v8t && p.k8tOn && !(EDGE && isEdge), skipOld = k8t && p.v8only;
+            const bool k8t = blk == 1 && cf_v8t && cf_k8tOn && !(EDGE && isEdge), skipOld = k8t && cf_v8only;
             if (!skipOld) {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
@@ -1861,13 +1875,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                   }
                 } else {
                   { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol); }
                 }
               } else {
                 { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol); }
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               if constexpr (DYN) {
@@ -1901,7 +1915,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
               barSync(1 + cw);
               if (issuer) {
-                if (p.kv8p) {
+                if (cf_kv8p) {
                   const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
                   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                                :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
@@ -1915,7 +1929,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             return;
           }
           // blk == 2 (V in 8a2): v8Direct uses ChatGPT's 1-PRMT 0x5140 shortcut with exact 1/16 scale (0x2c002c00u under v8onlySafe)
-          const bool v8Direct = !EDGE && (blk == 2 && p.v8t && p.v8only);
+          const bool v8Direct = !EDGE && (blk == 2 && cf_v8t && cf_v8only);
           if (v8Direct) {
             const uint32_t ysA = su(Ys);
             constexpr uint32_t vsc = 0x2c002c00u;
@@ -1939,7 +1953,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             barSync(1 + cw);
             if (issuer) {
-              if (p.kv8p) {
+              if (cf_kv8p) {
                 const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
                 asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                              :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
@@ -1951,7 +1965,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             }
             return;
           }
-          // Non-v8Direct in 8a2 (EDGE or !p.v8t): fall through to half2 stTile128 store (untrimmed)
+          // Non-v8Direct in 8a2 (EDGE or !cf_v8t): fall through to half2 stTile128 store (untrimmed)
         }
         if constexpr (!K8 && blk == 0) {
           if (p.q8_16) {
@@ -1992,14 +2006,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                   }
                 } else if (pkQ) {
                   asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                               :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+                               :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
                 } else {
-                  tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                  tma3StoreHint(&p.mo8, su(Ys), 0, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
                 }
               } else {
                 if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
-                                      :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
-                else tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                                      :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+                else tma3StoreHint(&p.mo8, su(Ys), 0, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               if constexpr (DYN) {
@@ -2037,8 +2051,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             else return w;
           }
         };
-        const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
-        const bool skipOld16 = (b32k && p.blk32kOnly);
+        const bool b32k = !K8 && (blk == 1 || blk == 2) && cf_blk32kOn && !(EDGE && isEdge);
+        const bool skipOld16 = (b32k && cf_blk32kOnly);
         if (!skipOld16) {
           if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
             const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
@@ -2065,7 +2079,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           if (issuer) {
             if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
               asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                           :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0) : "memory");
+                           :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(cf_tt ? b0 : ar), "r"(cf_tt ? ar : b0), "r"(0) : "memory");
             } else if constexpr (EDGE) {
               if (isEdge) {
 #pragma unroll
@@ -2076,12 +2090,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                   }
                 }
               } else {
-                tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-                tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                tma3StoreHint(&p.mo, su(Ys),         blk * 128,      cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+                tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
               }
             } else {
-              tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-              tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              tma3StoreHint(&p.mo, su(Ys),         blk * 128,      cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
+              tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, cf_tt ? b0 : ar, cf_tt ? ar : b0, qkvPol);
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             if constexpr (DYN) {
@@ -2212,11 +2226,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int bbB  = bbA + 8;
         if (rowA < p.n) {
           if (bbA < p.n) {
-            const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+            const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
             p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab0);
           }
           if (bbB < p.n) {
-            const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+            const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
             p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab2);
           }
         }
@@ -2238,11 +2252,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const int bbB  = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
-          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[0]);
         }
         if (bbB < p.n) {
-          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[2]);
         }
       }
@@ -2272,11 +2286,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const int bbB  = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
-          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          const size_t ii = cf_swap ? (size_t)bbA : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[0]);
         }
         if (bbB < p.n) {
-          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          const size_t ii = cf_swap ? (size_t)bbB : (size_t)rowA, jj = cf_swap ? (size_t)rowA : (size_t)bbB;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[2]);
         }
       }
@@ -2434,6 +2448,13 @@ inline bool willGath8Gin16() {
   static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN"))) &&
                          !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   return on && !fp8TriHopper() && o8E4m3On() && !fl90::GATE_OUT.qb;
+}
+// (#1230: may goutgGin90K run with CF's literals? AF3_GG_CF=0 off)
+inline int ggCf(const ParamsGG& p) {
+  static const bool on = !(getenv("AF3_GG_CF") && !atoi(getenv("AF3_GG_CF")));
+  if (!on || p.swap || !p.prePair || !p.evenDeal || p.tkTileSlot) return 0;
+  if (!p.tt && !p.tto && !p.v8t && !p.v8only && !p.kv8p && !p.k8tOn && !p.blk32kOn && !p.blk32kOnly) return 1;
+  return 0;
 }
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
@@ -2749,9 +2770,18 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             if (!attrQ) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 2, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136,Q8,H>"); attrQ = true; }
             trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 2, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
           } else {
-            static LF_TLS bool attr = false;
-            if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136,3WG,H>"); attr = true; }
-            trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+            bool cfDone = false;
+            if (ggCf(p)) {   // (#1230)
+              static LF_TLS bool attrCf = false;
+              if (!attrCf) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true, false, false, 1>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136,3WG,H,CF>"); attrCf = true; }
+              trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true, false, false, 1>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+              cfDone = true;
+            }
+            if (!cfDone) {
+              static LF_TLS bool attr = false;
+              if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136,3WG,H>"); attr = true; }
+              trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3, false, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+            }
           }
         } else if (goE8 && ggK136 && gg3WgEdge) {
           static LF_TLS bool attr = false;
