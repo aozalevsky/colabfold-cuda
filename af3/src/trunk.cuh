@@ -397,10 +397,10 @@ struct Trunk {
   float *prevPair, *prevSingle;
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
-  bool tomaCoarse = false;             // alternating-pass 2:1 Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK)
+  bool tomaCoarse = false;             // 2:1 Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK)
   bool tomaRetire = false;             // retire trtoma.* private scratch right after the last coarse unpool
   bool tomaRan = false;                // set by runTrunk when a planned coarse pass actually executed
-  bool tomaIfacePromoted = false;      // whether Pass-0 distogram interface/pocket promotion updated tomaGrp0/1
+  bool tomaIfacePromoted = false;      // whether pre-coarse distogram interface/pocket promotion updated tomaGrp0/1
   std::vector<uint8_t> tomaKeep1;      // fixed 1:1 protection mask built once per fold by tomaBaseKeep1
   std::vector<uint8_t> tomaNonProt;    // non-protein live token mask built once per fold alongside tomaKeep1
   std::vector<int> tomaGrp0, tomaGrp1; // finalized 2:1 grouping cached once and reused across coarse passes
@@ -5993,7 +5993,7 @@ inline void tomaBaseKeep1(int n, std::vector<uint8_t>& keep1, std::vector<uint8_
   }
 }
 // Build 2:1 contiguous same-chain standard protein groups from a precomputed base keep1 mask in O(N).
-// Preserves ligands, DNA, RNA, modified/covalently-bonded/masked tokens, Pass-0 interface/pocket residues,
+// Preserves ligands, DNA, RNA, modified/covalently-bonded/masked tokens, pre-coarse interface/pocket residues,
 // chain boundaries, and odd tails 1:1.
 inline int tomaPlanGroupsFromKeep1(int n, const std::vector<uint8_t>& baseKeep1,
                                    const std::vector<uint8_t>* extraKeep1,
@@ -6037,8 +6037,7 @@ inline bool tomaEligibleShape(int n, int m, int C, int Cs, bool p16) {
   return roomFor(need, { "trtoma.pairC", "trtoma.singleC", "trtoma.singleC0",
                          "trtoma.pmaskC", "trtoma.smaskC", "trtoma.g0", "trtoma.g1" });
 }
-// Shared runtime eligibility check used by both af3.cu (before selecting coarse vs full-pass triP8 schedule)
-// and runTrunk (before executing coarse Pairformer blocks) so low-memory fallback uses the full-pass schedule.
+// Shared runtime eligibility check used before committing a coarse pass so low-memory fallback uses the full-pass schedule.
 inline bool tomaCanRunNow(const Trunk& t) {
   const int m = (int)t.tomaGrp0.size();
   const size_t pairs = (size_t)t.n * t.n;
@@ -6047,11 +6046,26 @@ inline bool tomaCanRunNow(const Trunk& t) {
   if (!M.has("trunk.pairformerBlocks.0.singleChannels")) return false;
   return tomaEligibleShape(t.n, m, t.C, t.Cs, t.p16);
 }
-// Pass-0 Adaptive Interface & Pocket Protection (AF3_TRUNK_TOMA_IFACE default 1):
-// After full-res Pass 0, projects inter-chain protein-protein pairs (asym[i] != asym[j]) and protein-nonprotein
-// strips through trunk.distogram (~0.01-0.2 ms once on Pass 0; 0 ms on single-chain monomers) to compute per-residue
-// max P(d < 12 A), promoting top interface/pocket residues (+-1 same-chain neighbors) to 1:1 and caching the
-// finalized 2:1 grouping in t.tomaGrp0/1 for all coarse passes without rescanning bond matrices.
+// Pre-reserve all trtoma.* private scratch buffers before MSA so post-MSA allocations cannot reject an approved coarse pass.
+inline bool tomaReserve(const Trunk& t) {
+  const int m = (int)t.tomaGrp0.size();
+  if (m <= 0 || m >= t.n || (int)t.tomaGrp1.size() != m) return false;
+  const size_t cPairBytes = (size_t)m * m * t.C * (t.p16 ? 2 : 4);
+  const bool ok = scratchNamed<int>("trtoma.g0", (size_t)m, false) &&
+                  scratchNamed<int>("trtoma.g1", (size_t)m, false) &&
+                  scratchNamed<char>("trtoma.pairC", cPairBytes, false) &&
+                  scratchNamed<float>("trtoma.singleC", (size_t)m * t.Cs, false) &&
+                  scratchNamed<float>("trtoma.singleC0", (size_t)m * t.Cs, false) &&
+                  scratchNamed<float>("trtoma.pmaskC", (size_t)m * m, false) &&
+                  scratchNamed<float>("trtoma.smaskC", (size_t)m, false);
+  if (!ok) retirePrivateScratch("trtoma.");
+  return ok;
+}
+// Pre-coarse Adaptive Interface & Pocket Protection (AF3_TRUNK_TOMA_IFACE default 1):
+// After full-res pass pocketAfterPass (Pass 4 under default P5 0x20), projects inter-chain protein-protein pairs
+// (asym[i] != asym[j]) and protein-nonprotein strips through trunk.distogram (~0.01-0.2 ms once; 0 ms on monomers)
+// to compute per-residue max P(d < 12 A), promoting top interface/pocket residues (+-1 same-chain neighbors) to 1:1
+// and caching the finalized 2:1 grouping in t.tomaGrp0/1 for all coarse passes without rescanning bond matrices.
 inline void tomaComputePocket(Trunk& t) {
   static const int ifaceEnv = getenv("AF3_TRUNK_TOMA_IFACE") ? atoi(getenv("AF3_TRUNK_TOMA_IFACE")) : 1;
   if (ifaceEnv <= 0) return;
@@ -6309,12 +6323,14 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
   ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   int k = 0;
-  // Alternating-pass 2:1 contiguous same-chain Pairformer coarsening (--toma, default passes 1 & 3):
+  // 2:1 contiguous same-chain Pairformer coarsening (--toma, default P5 0x20 pass 5 for 16-bit OB0; off by default in 8-bit/other models):
   // pools standard consecutive protein residue pairs into M ~ N/2 coarse tokens, keeping ligands/DNA/RNA/modified/
-  // covalently-bonded/masked tokens, chain boundaries, and Pass-0 distogram interface/pocket residues 1:1, then
+  // covalently-bonded/masked tokens, chain boundaries, and pre-coarse distogram interface/pocket residues 1:1, then
   // restores full-resolution pair/single via merged-group diagonal-protected residual unpooling.
+  // trtoma.* buffers are pre-reserved by tomaReserve(t) in af3.cu before MSA so this predicate cannot flip after MSA.
   t.tomaRan = false;
-  const bool tomaRun = t.tomaCoarse && !tight && blocks_ > 0 && tomaCanRunNow(t);
+  const bool tomaRun = t.tomaCoarse && !tight && blocks_ > 0 &&
+                       !t.tomaGrp0.empty() && t.tomaGrp0.size() == t.tomaGrp1.size();
   if (tomaRun) {
     const int n = t.n;
     const int m = (int)t.tomaGrp0.size();

@@ -999,8 +999,13 @@ static int foldMain(int argc, char** argv) {
           !M.has("trunk.pairformerBlocks.0.singleChannels") ||
           shortPair(pairs, t.C) || t.n < tomaMinN || lastPass < 2) return 0u;
       const char* em = getenv("AF3_TRUNK_TOMA_MASK");
-      // Default 0x0A: alternating odd passes p=1, 3 (Pass 0 full + full repair pass p=2 + full tail p=4..lastPass).
-      uint32_t mask = (em && *em) ? (uint32_t)strtoul(em, nullptr, 0) : 0x0Au;
+      // Default 0x20 (midpoint coarse pass p=5, pre-coarse Pass-4 interface/pocket protection, full tail p=6..lastPass)
+      // ONLY for 16-bit OpenBind-0 under --approx=2 --toma; OFF (0) by default in 8-bit and across other models.
+      // Explicit AF3_TRUNK_TOMA_MASK overrides remain available under --toma for research (AF3_TRUNK_TOMA_MASK=0 disables).
+      const bool isOb0 = !family.empty() && lf::weights::dialectNamed(family).t->name == std::string("openbind0") &&
+                         !M.flag("trunk.dialect.perBlockPairLayerNorm");
+      const bool def16Ob0 = proc().noFp8 && isOb0 && lfmath::allowApprox2();
+      uint32_t mask = (em && *em) ? (uint32_t)strtoul(em, nullptr, 0) : (def16Ob0 ? 0x20u : 0u);
       const int maxBit = lastPass - 1;
       const uint32_t keep = (maxBit >= 31 ? ~0u : ((1u << (maxBit + 1)) - 1u)) & ~1u;   // Pass 0 & lastPass always full
       const uint32_t eff = mask & keep;
@@ -1393,7 +1398,8 @@ static int foldMain(int argc, char** argv) {
         }
       }
       const bool tomaPlannedNow = unsigned(pass) < 32u && (((tomaMask >> pass) & 1u) != 0u);
-      const bool tomaNow = tomaPlannedNow && tomaCanRunNow(t);
+      // Reserve trtoma.* private scratch before committing to the coarse schedule so post-MSA roomFor() cannot flip.
+      const bool tomaNow = tomaPlannedNow && tomaCanRunNow(t) && tomaReserve(t);
       if (tomaPlannedNow && !tomaNow) {
         if (getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY")))
           fprintf(stderr, "trtoma: pass %d fallback to full-res (n=%d m=%zu)\n", pass, t.n, t.tomaGrp0.size());

@@ -36,7 +36,8 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
 }
 namespace trtoma {
-// Alternating-pass 2:1 contiguous same-chain Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK default 0x0A):
+// 2:1 contiguous same-chain Pairformer token coarsening (--toma; default AF3_TRUNK_TOMA_MASK=0x20 pass 5 for 16-bit
+// OpenBind-0 under --approx=2 --toma, off by default in 8-bit and other models, AF3_TRUNK_TOMA_MASK=0 disables):
 // pools full-resolution pair/single/masks into coarse buffers (no pairC0 needed: unpoolPairK recomputes the exact
 // 00,01,10,11 mean rounded once through PT from unmodified full-resolution pair), and unpools back via merged-group
 // diagonal-protected residual unpooling (skips g == h when grpTok1[g] >= 0; updates singleton diagonals cleanly).
