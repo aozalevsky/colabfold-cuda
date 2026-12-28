@@ -1560,6 +1560,7 @@ FL90_DEVI void spSelBody(const Params& p) {
     if (blockIdx.x == 0) {
       buf[0] = (uint32_t)spMode; buf[1] = (uint32_t)spDiag;
       buf[2] = (uint32_t)tiles;  buf[3] = (uint32_t)p.heads;
+      buf[5] = 0u;   // reset dynamic item-claiming ticket slot per replay (buf[4] stays headDenseMask)
     }
   }
 }
@@ -5057,9 +5058,11 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
 template <int LAST, bool ROW_HEADS, int EXPF = 16>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
-  constexpr bool QPK = (EXPF >= 400);
-  constexpr bool BT  = (((EXPF % 400) / 200) != 0);
-  constexpr int EF_RAW = EXPF % 200;
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000);
+  constexpr int EXPF_B = EXPF % 2000;
+  constexpr bool QPK = (EXPF_B >= 400);
+  constexpr bool BT  = (((EXPF_B % 400) / 200) != 0);
+  constexpr int EF_RAW = EXPF_B % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
@@ -5073,13 +5076,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   constexpr int O_Q = O_ONES + 2048;               // 174080
   constexpr int O_BARS = O_Q + QSLOTS * Q_TRIPLE;  // 223232
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8; // 223296 <= 232448
-  static_assert(TOTAL_B <= 232448, "streamRows16_4x3K smem");
-  const int KVF = (EF_RAW == 128 && LAST == 32) ? 1 : FZ ? 0 : (int)p.kvf;   // (#807, KITE / ANaka: 800 tokens: the next item's first stage before the wait for its query slot; EF_RAW covers both stock 128 and #802 328/528/728)
+  static_assert(TOTAL_B + (SPARSE ? 64 : 0) <= 232448, "streamRows16_4x3K smem");
+  const int KVF = SPARSE ? 0 : ((EF_RAW == 128 && LAST == 32) ? 1 : FZ ? 0 : (int)p.kvf);   // (#807, KITE / ANaka: 800 tokens: the next item's first stage before the wait for its query slot; EF_RAW covers both stock 128 and #802 328/528/728)
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
+  uint32_t* spMeta = reinterpret_cast<uint32_t*>(smem + ((TOTAL_B + 15) & ~15));
+  auto rdSpMeta = [&](int slot) __attribute__((always_inline)) -> uint32_t {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(su(spMeta + slot)));
+    return v;
+  };
+  auto wrSpMeta = [&](int slot, uint32_t v) __attribute__((always_inline)) {
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(su(spMeta + slot)), "r"(v) : "memory");
+  };
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
@@ -5136,6 +5148,34 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
     return true;
   };
+  auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
+    if constexpr (!SPARSE) { return 0xffffffffu; }
+    if (row0 >= p.rows) {
+      const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+      uint32_t mPad = 7u;
+      if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
+      return mPad & padFull;
+    }
+    const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
+    const bool isRg4 = (buf[0] == 2u);
+    const int qt0 = q0 >> 6;
+    const int nq = isPair ? 2 : 3;
+    const uint32_t* base = buf + 16 + ((isRg4 ? ((row0 >> 2) * heads) : 0) + h) * 32 + qt0;
+    uint32_t m = base[0];
+    if (qt0 + 1 < qt1) m |= base[1];
+    if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
+    const uint32_t spDiag = buf[1];
+    if (spDiag & 2u) {
+      const int rt = row0 >> 6;
+      if (rt < tiles) m |= (1u << rt);
+      if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
+    }
+    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+    const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+    m &= fullM;
+    if (__popc(m) < 3) m = (m | 7u) & fullM;
+    return m;
+  };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     // (fable #673, as in streamRows16_4x4K: keep the bias plane in L2 while the K / V stream passes)
@@ -5154,6 +5194,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        uint32_t spRem = 0u;
+        if constexpr (SPARSE) {
+          spRem = getItemMask(q0, row0, h, isPair);
+          wrSpMeta(0, ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u));
+        }
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
         const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
         const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
@@ -5163,7 +5208,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         if (!isPair) tma3(qDst + 2 * Q_TILE + qOff, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = kvPre; t < tiles; ++t, ++u) {
+        for (int t = SPARSE ? (__ffs(spRem) - 1) : kvPre; SPARSE ? (spRem != 0u) : (t < tiles);
+             spRem &= (spRem - 1u), t = SPARSE ? (__ffs(spRem) - 1) : (t + 1), ++u) {
           const int s = (int)(u % NST);
           if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -5174,7 +5220,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           loadKv4(st + 3 * BIAS_B, p, full + s, h, t, row0);
         }
         kvPre = 0;
-        {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
+        if constexpr (!SPARSE) {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
           if (KVF > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
@@ -5228,6 +5274,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   int q0, row0, h; bool isPair;
   for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
     barWait(qFull, (uint32_t)(k & 1));
+    auto loadSpCnt = [&]() __attribute__((always_inline)) -> int {
+      if constexpr (!SPARSE) return tiles;
+      return (int)(__shfl_sync(~0u, rdSpMeta(0), 0) >> 1);
+    };
+    auto loadSpLastT = [&]() __attribute__((always_inline)) -> int {
+      if constexpr (!SPARSE || LAST < 64) return tiles - 1;
+      return (__shfl_sync(~0u, rdSpMeta(0), 0) & 1u) ? (tiles - 1) : 0;
+    };
     auto scaleQTile = [&](uint32_t byteOff) __attribute__((always_inline)) {
       half* qp = reinterpret_cast<half*>(smem + byteOff);
 #pragma unroll
@@ -5239,7 +5293,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float2 f = __half22float2(asH2(u4[j]));
-          if (p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
+          if (!SPARSE && p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
           u4[j] = asU32(__floats2half2_rn(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
@@ -5529,7 +5583,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
         loadBiasT(bsTq, 0, curS, carry, W64, std::false_type{});
-        auto runStep2BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep2BS = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           constexpr int N = decltype(curW)::value;
 #pragma unroll
           for (int i = 0; i < N / 4; ++i)
@@ -5549,7 +5603,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasT(bsTq, t + 1, nxtS, carry, nxtW, nxtLast);
+            loadBiasT(bsTq, tNxtArg, nxtS, carry, nxtW, nxtLast);
             wgWait0(); fenceR(biasA); a1.fence();
             if (lane == 0) barArrive(empty + curS);
             curS = nxtS; curPh = nxtPh;
@@ -5558,12 +5612,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             if (lane == 0) barArrive(empty + curS);
           }
         };
-        runStep2BS(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep2BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep2BS(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep2BS(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep2BS(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep2BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep2BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep2BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep2BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep2BS(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep2BS(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep2BS(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
         writeOutRow(row0 + rA,     q0 + bsTq * BQ, a0, unpackOvf(ovfPack, 0));
         writeOutRow(row0 + rA + 1, q0 + bsTq * BQ, a1, unpackOvf(ovfPack, 1));
       } else {
@@ -5581,7 +5648,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
         loadBiasT(tqA, 0, curS, biasA, W64, std::false_type{});
-        auto runStep3BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep3BS = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           constexpr int N = decltype(curW)::value;
 #pragma unroll
           for (int i = 0; i < N / 4; ++i)
@@ -5609,7 +5676,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasT(tqA, t + 1, nxtS, biasA, nxtW, nxtLast);
+            loadBiasT(tqA, tNxtArg, nxtS, biasA, nxtW, nxtLast);
             wgWait0(); fenceR(carry); a2.fence();
             if (lane == 0) barArrive(empty + curS);
             curS = nxtS; curPh = nxtPh;
@@ -5618,12 +5685,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             if (lane == 0) barArrive(empty + curS);
           }
         };
-        runStep3BS(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep3BS(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep3BS(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep3BS(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep3BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep3BS(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep3BS(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep3BS(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
         writeOutRow(row0 + rA0,     q0 + tqA * BQ, a0, unpackOvf(ovfPack, 0));
         writeOutRow(row0 + rA0 + 1, q0 + tqA * BQ, a1, unpackOvf(ovfPack, 1));
         writeOutRow(row0 + wg,      q0 + BQ,       a2, unpackOvf(ovfPack, 2));
@@ -5723,7 +5803,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
-      auto runStep2 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
+      auto runStep2 = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
         softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
         loadQK_Q(1, t, curS, curPh, next, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); a0.fence();
@@ -5732,7 +5812,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh;
           if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
-          loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
+          loadQK_Q(0, tNxtArg, nxtS, nxtPh, carry, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(next); a1.fence();
           if (lane == 0) barArrive(empty + curS);
@@ -5743,12 +5823,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           if (lane == 0) barArrive(empty + curS);
         }
       };
-      runStep2(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+      if constexpr (SPARSE) {
+        runStep2(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u)
-        runStep2(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-      runStep2(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-      runStep2(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        for (; spRem > 0; --spRem) {
+          runStep2(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        }
+        const int spLastT = loadSpLastT();
+        u += (uint32_t)loadSpCnt();
+        runStep2(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+        runStep2(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+      } else {
+        runStep2(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep2(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep2(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep2(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      }
       writeOut(q0, a0, ovfBad0); writeOut(q0 + BQ, a1, ovfBad1);
     } else {
       PVAcc<true> a0{}, a1{}, a2{};
@@ -5760,7 +5853,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
-      auto runStep3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
+      auto runStep3 = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
         softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
         loadQK_Q(1, t, curS, curPh, next, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); a0.fence();
@@ -5772,7 +5865,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh;
           if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
-          loadQK_Q(0, t + 1, nxtS, nxtPh, next, nxtW, nxtLast);
+          loadQK_Q(0, tNxtArg, nxtS, nxtPh, next, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); a2.fence();
           if (lane == 0) barArrive(empty + curS);
@@ -5785,12 +5878,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           if (lane == 0) barArrive(empty + curS);
         }
       };
-      runStep3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+      if constexpr (SPARSE) {
+        runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u)
-        runStep3(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-      runStep3(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-      runStep3(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        for (; spRem > 0; --spRem) {
+          runStep3(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        }
+        const int spLastT = loadSpLastT();
+        u += (uint32_t)loadSpCnt();
+        runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+        runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+      } else {
+        runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep3(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep3(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep3(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      }
       writeOut(q0, a0, ovfBad0); writeOut(q0 + BQ, a1, ovfBad1); writeOut(q0 + 2 * BQ, a2, ovfBad2);
     }
     }
@@ -5807,17 +5913,29 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   fillItemDiv(ps, sms, nTrip + nPair, nTrip, nPair, (ps.rows + 3) / 4, nPair == 0 ? 1 : (nTrip + nPair));
   constexpr size_t SMEM = 223296;
   auto go = [&](auto rhTag, auto efTag) {
-    auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
+    constexpr int EF = decltype(efTag)::value;
+    if constexpr (flFz(EF) >= 100) {
+      if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+        auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(EF) + 2000>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySp = false;
+        if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
+        return;
+      }
+    }
+    auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, EF>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
-      auto frozen = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value)>;
+    if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(EF)>;
       static LF_TLS bool readyFz = false;
       if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
       kernel = frozen;
     }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
-    if constexpr (((decltype(efTag)::value % 400) / 200) != 0) ++BIAST16_LAUNCHES;
+    if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
   };
   static const bool p6Off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
                             (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
@@ -5847,8 +5965,10 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
 // (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
 template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
-  constexpr bool Q6_OPT = (EXPF >= 200);
-  constexpr int EF_RAW = EXPF % 200;
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000);
+  constexpr int EXPF_B = EXPF % 2000;
+  constexpr bool Q6_OPT = (EXPF_B >= 200);
+  constexpr int EF_RAW = EXPF_B % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   static_assert(!HPAIR || (ROW_HEADS && !SPLIT && (EXP_FMA == 24 || EXP_FMA == 28)), "HPAIR: the plain row-major EF24 body only");
@@ -5875,12 +5995,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   constexpr int O_BARS = O_Q + (Q6 ? 6 * Q_TILE : QSLOTS * Q_TRIPLE);  // 231424 (P8, Q6) or 198656
   constexpr int NQB = Q6 ? 3 : QSLOTS;                                 // (Q6: lo bank 0, lo bank 1, hi)
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * NQB) * 8; // 231472 (P8), 231504 (Q6) or 198704 <= 232448
-  static_assert(TOTAL_B <= 232448, "streamRows16_4x4K smem");
+  static_assert(TOTAL_B + (SPARSE ? 64 : 0) <= 232448, "streamRows16_4x4K smem");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + NQB;
+  uint32_t* spMeta = reinterpret_cast<uint32_t*>(smem + ((TOTAL_B + 15) & ~15));
+  auto rdSpMeta = [&](int slot) __attribute__((always_inline)) -> uint32_t {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(su(spMeta + slot)));
+    return v;
+  };
+  auto wrSpMeta = [&](int slot, uint32_t v) __attribute__((always_inline)) {
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(su(spMeta + slot)), "r"(v) : "memory");
+  };
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK);
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
@@ -5989,6 +6118,49 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
     return true;
   };
+  auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
+    if constexpr (!SPARSE) { return 0xffffffffu; }
+    if (row0 >= p.rows) {
+      const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+      uint32_t mPad = 7u;
+      if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
+      return mPad & padFull;
+    }
+    const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
+    const bool isRg4 = (buf[0] == 2u);
+    const int qt0 = q0 >> 6;
+    const int nq = (P8 && isPair) ? 2 : ((!P8 && isPair) ? 3 : 4);
+    const uint32_t* base = buf + 16 + ((isRg4 ? ((row0 >> 2) * heads) : 0) + h) * 32 + qt0;
+    uint32_t m = base[0];
+    if (qt0 + 1 < qt1) m |= base[1];
+    if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
+    if (nq > 3 && qt0 + 3 < qt1) m |= base[3];
+    if constexpr (P8) {
+      if (isRg4 && isPair && row0 + 4 < p.rows) {
+        const uint32_t* base2 = base + heads * 32;
+        m |= base2[0];
+        if (qt0 + 1 < qt1) m |= base2[1];
+      }
+    }
+    const uint32_t spDiag = buf[1];
+    if (spDiag & 2u) {
+      const int rt = row0 >> 6;
+      if (rt < tiles) m |= (1u << rt);
+      if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
+      if constexpr (P8) {
+        if (isPair && row0 + 4 < p.rows) {
+          const int rt2 = (row0 + 4) >> 6;
+          if (rt2 < tiles) m |= (1u << rt2);
+          if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
+        }
+      }
+    }
+    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+    const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+    m &= fullM;
+    if (__popc(m) < 3) m = (m | 7u) & fullM;
+    return m;
+  };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     // (fable #673 + tlpinney PR #97: hoist bHint out of the bias TMA loop while preserving AF3_B_HINT=0)
@@ -6010,8 +6182,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           int q0, row0, h; bool isPair;
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
+            uint32_t spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
 #pragma unroll 1
-            for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
+            for (int t = SPARSE ? (__ffs(spRem0) - 1) : (LAST != 64 ? kvPre : 0); SPARSE ? (spRem0 != 0u) : (t < tiles);
+                 spRem0 &= (spRem0 - 1u), t = SPARSE ? (__ffs(spRem0) - 1) : (t + 1), ++u) {
               const int s = (int)(u % NST);
               if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -6021,7 +6195,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h, HT);
               if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h, HT);
             }
-            if constexpr (LAST != 64) {
+            if constexpr (!SPARSE && LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
               if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
@@ -6052,16 +6226,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             const uint32_t kvBytes = (P8 && isPair) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
+            uint32_t spRem32 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+            int spIt = 0;
 #pragma unroll 1
-            for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
+            for (int t = SPARSE ? (__ffs(spRem32) - 1) : (LAST != 64 ? kvPre : 0); SPARSE ? (spRem32 != 0u) : (t < tiles);
+                 spRem32 &= (spRem32 - 1u), t = SPARSE ? (__ffs(spRem32) - 1) : (t + 1), ++u, ++spIt) {
               const int s = (int)(u % NST);
-              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (P8) if (isPair && t < NST) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (P8) { if (isPair && (SPARSE ? (spIt < NST) : (t < NST))) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); } }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, kvBytes);
               loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, h, t, row0);
               if constexpr (P8) if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
             }
-            if constexpr (LAST != 64) {
+            if constexpr (!SPARSE && LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
               if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
@@ -6085,9 +6262,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
           const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
           if constexpr (Q6) {
-            auto loLoad = [&](int k, int q0, int row0, int h) {   // (tiles 0 / 1 of item k into bank k & 1)
+            auto loLoad = [&](int k, int q0, int row0, int h, bool isPair) {   // (tiles 0 / 1 of item k into bank k & 1)
               const int b = k & 1;
               if (k > 1) barWait(qEmpty + b, (uint32_t)(((k >> 1) - 1) & 1));
+              if constexpr (SPARSE) {
+                const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
+                wrSpMeta(b, ((uint32_t)__popc(mTmp) << 1) | ((mTmp >> (tiles - 1)) & 1u));
+              }
               const uint32_t d = qDst + (uint32_t)(b * 4 * Q_TILE);
               barExpect(qFull + b, 2u * qB);
               const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -6095,19 +6276,24 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               tma3(d + Q_TILE + qOff, &p.mq8, qFull + b, qC0, q0 + BQ, qR0);
             };
             if (!itemAt(0, q0, row0, h, isPair)) return;
-            loLoad(0, q0, row0, h);
+            loLoad(0, q0, row0, h, isPair);
             for (int k = 0;; ++k) {
               if (k > 0) barWait(qEmpty + 2, (uint32_t)((k - 1) & 1));
+              if constexpr (SPARSE) { wrSpMeta(2, rdSpMeta(k & 1)); }
               const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
               barExpect(qFull + 2, isPair ? qB : (2u * qB));
               tma3(qDst + 2 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
               if (!isPair) tma3(qDst + 3 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
               if (!itemAt(k + 1, q0, row0, h, isPair)) return;
-              loLoad(k + 1, q0, row0, h);
+              loLoad(k + 1, q0, row0, h, isPair);
             }
-          } else
+          } else {
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+            if constexpr (SPARSE) {
+              const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
+              wrSpMeta(0, ((uint32_t)__popc(mTmp) << 1) | ((mTmp >> (tiles - 1)) & 1u));
+            }
             const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
             barExpect(qFull, (!P8 && isPair) ? (3u * qB) : (4u * qB));
             tma3(qDst + qOff,          &p.mq8, qFull, qC0, q0,          qR0);
@@ -6125,6 +6311,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               if (!isPair) tma3(qDst + 3 * Q_TILE + qOff, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
             }
           }
+          }
         }
         return;
       }
@@ -6138,6 +6325,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        uint32_t spRemS = 0u;
+        if constexpr (SPARSE) {
+          spRemS = getItemMask(q0, row0, h, isPair);
+          wrSpMeta(0, ((uint32_t)__popc(spRemS) << 1) | ((spRemS >> (tiles - 1)) & 1u));
+        }
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
         barExpect(qFull, (!P8 && isPair) ? (3u * qB) : (4u * qB));
         tma3(qDst + qOff,          &p.mq8, qFull, qC0, q0,      qR0);
@@ -6157,7 +6349,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t stgBytes = P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)(4 * BIAS_B + 4 * KV_ROW))
                                      : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
 #pragma unroll 1
-        for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
+        for (int t = SPARSE ? (__ffs(spRemS) - 1) : (LAST != 64 ? kvPre : 0); SPARSE ? (spRemS != 0u) : (t < tiles);
+             spRemS &= (spRemS - 1u), t = SPARSE ? (__ffs(spRemS) - 1) : (t + 1), ++u) {
           const int s = (int)(u % NST);
           if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -6169,7 +6362,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, h, t, row0);
           if constexpr (P8) if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
         }
-        if constexpr (LAST != 64) {
+        if constexpr (!SPARSE && LAST != 64) {
           // (ChatGPT/Gemini C118 audit: LAST==64 in 16b 4x4 spills 8/16B stack in prologue/producer, costing +7 ms plain / +29 ms --approx at 1400;
           //  excluding LAST==64 restores STACK:0 byte-identical SASS to C117 while keeping -14.1 ms at 1000 16p LAST==48.)
           kvPre = 0;
@@ -6243,14 +6436,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
     }
     else barWait(qFull, (uint32_t)(k & 1));
+    auto loadSpCnt = [&]() __attribute__((always_inline)) -> int {
+      if constexpr (!SPARSE) return tiles;
+      const int spSlot = Q6 ? (__shfl_sync(~0u, wg, 0) < 2 ? (k & 1) : 2) : 0;
+      return (int)(__shfl_sync(~0u, rdSpMeta(spSlot), 0) >> 1);
+    };
+    auto loadSpLastT = [&]() __attribute__((always_inline)) -> int {
+      if constexpr (!SPARSE || LAST < 64) return tiles - 1;
+      const int spSlot = Q6 ? (__shfl_sync(~0u, wg, 0) < 2 ? (k & 1) : 2) : 0;
+      return (__shfl_sync(~0u, rdSpMeta(spSlot), 0) & 1u) ? (tiles - 1) : 0;
+    };
     if constexpr (!P8 && !QUAD_Q6 && USE_4P) {
       if (__shfl_sync(~0u, isPair && wg == 3, 0)) {
+        const int spCntIdle = loadSpCnt();
         if (lane == 0) {
           if constexpr (Q6) asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0], 2;\n}\n" :: "r"(su(qEmpty + 2)) : "memory");
           else barArrive(qEmpty);
         }
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        for (int t = 0; t < spCntIdle; ++t, ++u) {
           const int s = (int)(u % NST); const uint32_t ph = (u / NST) & 1u;
           barWait(full + s, ph);
           if (lane == 0) barArrive(empty + s);
@@ -6269,7 +6473,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float2 f = __half22float2(asH2(u4[j]));
-          if (p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
+          if (!SPARSE && p.qBias) { f.x += p.qBias[h * D + col + 2 * j]; f.y += p.qBias[h * D + col + 2 * j + 1]; }
           u4[j] = asU32(__floats2half2_rn(f.x * qs, f.y * qs));
         }
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
@@ -6692,7 +6896,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
         loadBiasT(tqA, 0, curS, biasA, W64, std::false_type{});
-        auto runStep3BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep3BS = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
 #pragma unroll
           for (int i = 0; i < 16; ++i)
             asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasA[i]));
@@ -6715,7 +6919,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasT(tqA, t + 1, nxtS, biasA, nxtW, nxtLast);
+            loadBiasT(tqA, tNxtArg, nxtS, biasA, nxtW, nxtLast);
             wgWait0(); fenceR(carry); a2.fence();
             if (lane == 0) barArrive(empty + curS);
             curS = nxtS; curPh = nxtPh;
@@ -6724,12 +6928,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if (lane == 0) barArrive(empty + curS);
           }
         };
-        runStep3BS(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep3BS(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep3BS(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep3BS(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep3BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep3BS(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep3BS(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep3BS(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
         auto unpackOvf3 = [&](int c) -> uint32_t {
           uint32_t m = 0u;
           if (ovfPack & (1u << (2 * c))) m |= 0x00008000u;
@@ -6749,7 +6966,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
-      auto runStep3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+      auto runStep3 = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
         if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
           softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
           wgWait0(); fenceR(carry); fenceR(next); a0.fence();
@@ -6767,7 +6984,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh;
           if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
-          loadQK_Q(0, t + 1, nxtS, nxtPh, next, nxtW, nxtLast);
+          loadQK_Q(0, tNxtArg, nxtS, nxtPh, next, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); a2.fence();
           if (lane == 0) barArrive(empty + curS);
@@ -6780,12 +6997,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (lane == 0) barArrive(empty + curS);
         }
       };
-      runStep3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+      if constexpr (SPARSE) {
+        runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u)
-        runStep3(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-      runStep3(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-      runStep3(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        for (; spRem > 0; --spRem) {
+          runStep3(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        }
+        const int spLastT = loadSpLastT();
+        u += (uint32_t)loadSpCnt();
+        runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+        runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+      } else {
+        runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep3(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep3(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep3(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      }
       writeOut(q0, a0, ovfBad0); writeOut(q0 + BQ, a1, ovfBad1); writeOut(q0 + 2 * BQ, a2, ovfBad2);
       }
     } else if constexpr (USE_BS16) {
@@ -7015,7 +7245,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll
         for (int i = 0; i < KBH; ++i) hold[i] = bufA[i];
         // (on entry: bufA holds row 0's bias, bufB is free, nothing is in flight: a group open across the loop edge serializes every group, C7514)
-        auto runStep4P = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep4P = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           if constexpr (KBH < 16) {
 #pragma unroll
             for (int i = KBH; i < 16; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(bufB[i]) : "r"(bufA[i]));
@@ -7053,7 +7283,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasBS(bIdx, t + 1, nxtS, bufA, nxtW, nxtLast);
+            loadBiasBS(bIdx, tNxtArg, nxtS, bufA, nxtW, nxtLast);
             wgWait0(); fenceR(bufB); a3.fence();
             if (lane == 0) barArrive(empty + curS);
 #pragma unroll
@@ -7064,12 +7294,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if (lane == 0) barArrive(empty + curS);
           }
         };
-        runStep4P(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep4P(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep4P(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep4P(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep4P(tiles - 1, std::false_type{}, W64, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep4P(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep4P(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep4P(spLastT, tiles, std::false_type{}, W64, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep4P(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep4P(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep4P(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep4P(tiles - 1, tiles, std::false_type{}, W64, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
       } else if constexpr (SPLIT && !ROW_HEADS) {
         // BS16h (8-word half-hold + mov.b32 + full carry/next PV+QK overlap, DEPBAR 36, 0 C751x on SPLIT=true 1000)
         uint32_t biasLo[8], carry[16], next[16];
@@ -7105,7 +7348,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         for (int i = 0; i < 8; ++i) biasLo[i] = carry[i];
         issueQK_BS(0, curS, carry);
         wgWait0(); fenceR(carry);
-        auto runStep4H = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep4H = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           softmaxPV_BS(0, curS, carry, a0, peaks0, thresh0, bFold0, ovfPack, firstTag, curW);
 #pragma unroll
           for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(biasLo[i]));
@@ -7135,7 +7378,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasBS(wgU, t + 1, nxtS, carry, nxtW, nxtLast);
+            loadBiasBS(wgU, tNxtArg, nxtS, carry, nxtW, nxtLast);
 #pragma unroll
             for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(biasLo[i]) : "r"(carry[i]));
             issueQK_BS(0, nxtS, carry);
@@ -7149,12 +7392,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if (lane == 0) barArrive(empty + curS);
           }
         };
-        runStep4H(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep4H(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep4H(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep4H(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep4H(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep4H(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep4H(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep4H(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep4H(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep4H(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep4H(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep4H(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
       } else {
         uint32_t biasReg[16], carry[16];
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
@@ -7166,7 +7422,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         } else {
           loadBiasBS(bIdx, 0, curS, biasReg, W64, std::false_type{});
         }
-        auto runStep4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+        auto runStep4 = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           if constexpr (P8 && LAST == 64) {
             issueQK_BS(0, curS, carry);
             wgWait0(); fenceR(carry);
@@ -7241,7 +7497,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               int nxtS = curS + 1; uint32_t nxtPh = curPh;
               if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
               barWait(full + nxtS, nxtPh);
-              loadBiasBS(bIdx, t + 1, nxtS, carry, nxtW, nxtLast);
+              loadBiasBS(bIdx, tNxtArg, nxtS, carry, nxtW, nxtLast);
               wgWait0(); fenceR(biasReg); a3.fence();
               if (lane == 0) barArrive(empty + curS);
 #pragma unroll
@@ -7277,7 +7533,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               const int nS = (curS + 1 == NST) ? 0 : curS + 1;
               barWait(full + nS, curPh ^ (uint32_t)(nS == 0));
               wgWait0(); fenceR(carry);
-              loadBiasBS(bIdx, t + 1, nS, biasReg, nxtW, nxtLast);
+              loadBiasBS(bIdx, tNxtArg, nS, biasReg, nxtW, nxtLast);
             } else { wgWait0(); fenceR(carry); }
             if constexpr (!decltype(hasNext)::value) {
               if (lane == 0) {
@@ -7296,7 +7552,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 int nxtS = curS + 1; uint32_t nxtPh = curPh;
                 if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
                 barWait(full + nxtS, nxtPh);
-                loadBiasBS(bIdx, t + 1, nxtS, biasReg, nxtW, nxtLast);
+                loadBiasBS(bIdx, tNxtArg, nxtS, biasReg, nxtW, nxtLast);
                 wgWait0(); fenceR(carry); a3.fence();
                 if (lane == 0) barArrive(empty + curS);
                 curS = nxtS; curPh = nxtPh;
@@ -7307,12 +7563,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             }
           }
         };
-        runStep4(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+        if constexpr (SPARSE) {
+          runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u)
-          runStep4(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        runStep4(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-        runStep4(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+          for (; spRem > 0; --spRem) {
+            runStep4(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          }
+          const int spLastT = loadSpLastT();
+          u += (uint32_t)loadSpCnt();
+          runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        } else {
+          runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 2; ++t, ++u)
+            runStep4(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+          runStep4(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+          runStep4(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        }
       }
       const int outRow0 = (P8 || USE_4P) ? (int)(outRowQPack >> 16) : row0;
       const int qWg = (P8 || USE_4P) ? (int)(outRowQPack & 0xffffu) : (q0 + wg * BQ);
@@ -7338,7 +7607,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
       // (four query tiles: carry / next alternate, so the next step's first tile lands in carry with no copy)
-      auto runStep4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+      auto runStep4 = [&](int t, int tNxtArg, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
         if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
           softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
           wgWait0(); fenceR(carry); fenceR(next); a0.fence();
@@ -7361,7 +7630,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh;
           if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
-          loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
+          loadQK_Q(0, tNxtArg, nxtS, nxtPh, carry, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(next); a3.fence();
           if (lane == 0) barArrive(empty + curS);
@@ -7372,12 +7641,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (lane == 0) barArrive(empty + curS);
         }
       };
-      runStep4(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+      if constexpr (SPARSE) {
+        runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        int spRem = loadSpCnt() - 3;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u)
-        runStep4(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-      runStep4(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
-      runStep4(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+        for (; spRem > 0; --spRem) {
+          runStep4(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        }
+        const int spLastT = loadSpLastT();
+        u += (uint32_t)loadSpCnt();
+        runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+        runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+      } else {
+        runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep4(t, t + 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep4(tiles - 2, tiles - 1, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep4(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      }
       writeOut(q0, a0, ovfBad0); writeOut(q0 + BQ, a1, ovfBad1); writeOut(q0 + 2 * BQ, a2, ovfBad2); writeOut(q0 + 3 * BQ, a3, ovfBad3);
     }
   }
@@ -7409,6 +7691,17 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     constexpr size_t SMEM = 198656 + 6 * 8;
 #endif
     ps.mProd = 1;
+    if constexpr (flFz(decltype(efTag)::value) >= 100) {
+      if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+        auto kernel = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value) + 2000, true, BTV, false, QPV>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySp = false;
+        if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+        if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        return;
+      }
+    }
     auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true, BTV, false, QPV>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7450,6 +7743,17 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       auto launchP8 = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;   // (GCC 11 rejects decltype(rhTag)::value inside the nested if constexpr below)
         auto goP8 = [&](auto efTag, auto qpkTag) {
+          if constexpr (flFz(decltype(efTag)::value) >= 100) {
+            if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+              auto kernel = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value) + 2000, false, BTV, false, decltype(qpkTag)::value>;
+              constexpr size_t SMEM_SP = SMEM_P8 + 64;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+          }
           auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, decltype(btTag)::value, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); ready = true; }
@@ -7484,6 +7788,17 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if constexpr (!decltype(rhTag)::value && (EF == 0 || IS_EF24)) {
       if (ps.biasT) {   // (fable, #333 for 16-bit: BT forms exist for the Blk32K call's row-major items + plain / mode-3 exps only - biasT16Takes)
         auto launchBT = [&](auto qpkTag) {
+          if constexpr (flFz(EF) >= 100) {
+            if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+              auto kernel = streamRows16_4x4K<LAST, false, flFz(EF) + 2000, false, true, false, decltype(qpkTag)::value>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+          }
           auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7507,6 +7822,17 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       if (ps.biasT) {   // (gemini #789: ROW_HEADS LAST48 EF28 BT forms, both HPAIR and stock order, both packed and unpacked Q)
         auto launchRhBT = [&](auto hpTag, auto qpkTag) {
           constexpr bool HPV = decltype(hpTag)::value, QPV = decltype(qpkTag)::value;
+          if constexpr (flFz(EF) >= 100) {
+            if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, true, HPV, QPV>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+          }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, true, HPV, QPV>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7530,6 +7856,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       }
       if constexpr (IS_Q6OPT) {
         if (hPair) {
+          if constexpr (flFz(EF) >= 100) {
+            if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, true, true>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+          }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7541,6 +7877,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           }
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         } else {
+          if constexpr (flFz(EF) >= 100) {
+            if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, false, true>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+          }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, false, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7557,6 +7903,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     }
     if constexpr (decltype(rhTag)::value && IS_EF24) {
       if (hPair && !ps.qHp) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
+        if constexpr (flFz(EF) >= 100) {
+          if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+            auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, true>;
+            constexpr size_t SMEM_SP = SMEM + 64;
+            static LF_TLS bool readySp = false;
+            if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            return;
+          }
+        }
         auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7572,6 +7928,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     }
     if constexpr (EF == 0 || IS_EF24) {
       if (ps.qHp) {
+        if constexpr (flFz(EF) >= 100) {
+          if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+            auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF) + 2000, false, false, false, true>;
+            constexpr size_t SMEM_SP = SMEM + 64;
+            static LF_TLS bool readySp = false;
+            if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            return;
+          }
+        }
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, EF, false, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -7586,6 +7952,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       }
     }
     if (ps.qHp) { fprintf(stderr, "flash90: QPK16 unsupported ef=%d rh=%d\n", decltype(efTag)::value, (int)decltype(rhTag)::value); lfExit(1); }
+    if constexpr (flFz(decltype(efTag)::value) >= 100) {
+      if (ps.qBias != nullptr && flFrozen16(ps, true)) {
+        auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 2000>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySp = false;
+        if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        return;
+      }
+    }
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -8815,6 +9191,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   };
   auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
     if constexpr (!SPARSE) { return 0xffffffffu; }
+    if (row0 >= p.rows) {
+      const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+      uint32_t mPad = 7u;
+      if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
+      return mPad & padFull;
+    }
     const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
     const bool isRg4 = (buf[0] == 2u);
     const int qt0 = q0 >> 6;
@@ -8836,7 +9218,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const int rt = row0 >> 6;
       if (rt < tiles) m |= (1u << rt);
       if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
-      if (P8 && isPair) {
+      if (P8 && isPair && row0 + 4 < p.rows) {
         const int rt2 = (row0 + 4) >> 6;
         if (rt2 < tiles) m |= (1u << rt2);
         if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
@@ -10028,6 +10410,23 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   // Sparse consumer reads p.qOrd / p.qHint from __grid_constant__ p so arbitrary non-multiple-of-8 lengths (and N > 1408)
   // are covered without requiring qPackedOn(n).
   return (flFzMode() & 2) && ps.use195 && !ps.use246 && ps.k8t && ps.kv8p && !ps.bHint && ps.out8;
+}
+inline bool sp16WillRun(const Params& p, int mode) {
+  constexpr bool spBs16Ok =
+#if !defined(AF3_BS16) || AF3_BS16
+    true;
+#else
+    false;
+#endif
+  const int spMode = spModeEnv();
+  const int spTiles = (p.n + BQ - 1) / BQ;
+  if (!spBs16Ok || (spMode != 1 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
+  if (p.heads != 4 || p.rows != p.n || p.qBias != nullptr) return false;
+  if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox()) return false;
+  Params ps = p;
+  ps.bHint = (uint8_t)(biasHintMode() & 1);
+  return flFrozen16(ps, true);
 }
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   constexpr size_t SEL_SMEM = 65536 + 9216;
@@ -12024,6 +12423,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 4u},
                                   CU_TENSOR_MAP_SWIZZLE_64B, l2pEnum(2));
               }
+              if (sp16WillRun(p, pvHaccMode16)) {
+                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                launchSpSel(p, static_cast<const void*>(qkvg),
+                            useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
+                            qLay16, useBlk32k ? blk32kT : 0, false);
+                p.qBias = reinterpret_cast<const float*>(spBufDev());
+                ++SPARSE_CALLS;
+              }
               if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16, hPair);
               else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16, hPair);
               else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16, hPair);
@@ -12036,6 +12443,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
               p.items = qtp3 * rg4 * heads;
               p.biasT = bt16G.armed;
+              if (sp16WillRun(p, pvHaccMode16)) {
+                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                launchSpSel(p, static_cast<const void*>(qkvg),
+                            useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
+                            qLay16, useBlk32k ? blk32kT : 0, false);
+                p.qBias = reinterpret_cast<const float*>(spBufDev());
+                ++SPARSE_CALLS;
+              }
               if (last <= 16) streamRows16_4x3<16>(p, sms, useRh, pvHaccMode16);
               else if (last <= 32) streamRows16_4x3<32>(p, sms, useRh, pvHaccMode16);
               else if (last <= 48) streamRows16_4x3<48>(p, sms, useRh, pvHaccMode16);

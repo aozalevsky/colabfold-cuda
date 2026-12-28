@@ -1271,7 +1271,7 @@ static int foldMain(int argc, char** argv) {
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
-        const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && fp8TriHopper() && !trunkRedo && !pvRedo && !sharded(t) &&
+        const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() &&
                                 t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
@@ -1373,7 +1373,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && fast && hopperKernels() && fp8TriHopper() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
+          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
