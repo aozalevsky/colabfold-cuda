@@ -887,7 +887,8 @@ def affn_header(files, n, s, k):
             params, bounds = ("bool ACT16_IN",), "384, 1"
         else:
             # C289 adds an optional output format to the two-block specialization.
-            params = ("bool ACT16_IN, bool E8", "bool ACT16_IN, bool E8, bool OUT8 = false")
+            params = ("bool ACT16_IN, bool E8", "bool ACT16_IN, bool E8, bool OUT8 = false",
+                      "bool ACT16_IN, bool E8, bool OUT8 = false, bool QKV_E8 = E8")
             bounds = "256, 2"
         decl = f"__global__ void __launch_bounds__({bounds}) {k}(const __grid_constant__ LnQParams p)"
         require(s[begin:brace].strip() in {f"template <{p}>\n{decl}" for p in params},
