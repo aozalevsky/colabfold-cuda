@@ -35,3 +35,35 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
 void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
 }
+namespace trtoma {
+// Early-pass 2:1 contiguous same-chain Pairformer token coarsening (AF3_TRUNK_TOMA):
+// pool full-resolution pair/single/masks into coarse buffers (no pairC0 needed: unpoolPairK recomputes
+// the exact 00,01,10,11 mean rounded once through PT from unmodified full-resolution pair),
+// and unpool back into full-resolution pair/single via residual-delta (mode 1), direct (mode 2),
+// diagonal-group protected residual-delta (mode 3, default: skips all g == h on pair), peptide-bond protected
+// (mode 4: skips g == h or |i-j| <= 1), or merged-group-only diagonal protected (mode 5: skips g == h only when
+// grpTok1[g] >= 0, updating singleton ligand/DNA/RNA/modified/covalent/tail diagonals cleanly).
+void launchPool(bool pair16, const float* pair, const float* single, const float* pairMask, const float* seqMask,
+                float* pairC, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
+                const int* grpTok0, const int* grpTok1, int n, int m, int C, int Cs, cudaStream_t stream,
+                float* triMaskOut = nullptr, float* triMaskIn = nullptr, float triSingW = 1.f, float triPairW = 1.f);
+void launchUnpool(bool pair16, float* pair, float* single, const float* pairC,
+                  const float* singleC, const float* singleC0, const int* grpTok0, const int* grpTok1,
+                  int n, int m, int C, int Cs, int mode, float alpha, cudaStream_t stream);
+// Opt-in AF3_TRUNK_TOMA_KEYMULT=1: add `delta` (-1.0f in base-2 half bias, -ln2 in f32) to unmasked singleton
+// (grpTok1[j] < 0) key columns j < n of bias[heads][n][stride], leaving merged groups and padding [n, stride) untouched.
+void launchKeyMultBias(half* bias, const int* grpTok1, const float* seqMaskC,
+                       int n, int stride, int heads, float delta, cudaStream_t stream, bool biasTrans = false);
+void launchKeyMultBias(float* bias, const int* grpTok1, const float* seqMaskC,
+                       int n, int stride, int heads, float delta, cudaStream_t stream, bool biasTrans = false);
+// Opt-in AF3_TRUNK_TOMA_STKM=1: add `delta` (-ln2) to unmasked singleton key columns j < n of single-track pair logits pl[heads][plHead].
+void launchSingleKeyMultBias(half* pl, const int* grpTok1, const float* seqMaskC,
+                             int n, size_t plHead, int heads, float delta, cudaStream_t stream);
+void launchSingleKeyMultBias(float* pl, const int* grpTok1, const float* seqMaskC,
+                             int n, size_t plHead, int heads, float delta, cudaStream_t stream);
+// Opt-in AF3_TRUNK_TOMA_POCKET: Pass-0 distogram strip gather + max P(d < cutoff) per protein residue vs non-protein tokens.
+void launchGatherPairStripF32(bool pair16, const float* pair, const int* protIdx, const int* ligIdx,
+                              float* outF32, int n, int nProt, int nLig, int C, cudaStream_t stream);
+void launchPocketScoreStrip(const float* halfLogits, float* protMaxP,
+                            int nProt, int nLig, int bins, int nearBins, float symScale, cudaStream_t stream);
+}
