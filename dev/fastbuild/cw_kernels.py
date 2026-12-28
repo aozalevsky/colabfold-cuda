@@ -501,14 +501,20 @@ class Runner:
         self.lock = threading.RLock(); self.live = set(); self.stopped = False
         # (the build's limit for all its units together, fastbuild.sh: CFW_KSLOTN lock files in CFW_KSLOTS)
         self.slots = os.environ.get('CFW_KSLOTS') or None
+        self.asked = self.slots is not None; self.nolimit = 0     # (compiles that ran without the limit they were given)
         try: self.nslots = max(1, int(os.environ.get('CFW_KSLOTN', '0')))
         except ValueError: self.nslots = 0
         if self.nslots < 1 or not (self.slots and os.path.isdir(self.slots)): self.slots = None
     def slot(self):
         """a lock on one of the build's slot files, held while one kernel is compiled: build.sh compiles many units
         side by side, and each has as many threads here as there are CPUs. A file that is free is taken, else one
-        is waited for. None (no slots given, or they cannot be locked): no limit but --jobs."""
-        if not self.slots: return None
+        is waited for. None (no slots given, or they cannot be locked): no limit but --jobs - a lock that fails
+        does not stop the compile, since a unit refused for it would be compiled as a whole on one thread, which
+        is slower than any overlap; build() says in its line of counts how many ran so (no_build_limit=)."""
+        if not self.slots:
+            if self.asked:
+                with self.lock: self.nolimit += 1
+            return None
         fd = None
         try:
             order = list(range(self.nslots)); random.shuffle(order)
@@ -522,6 +528,7 @@ class Runner:
             if fd is not None:
                 try: os.close(fd)
                 except OSError: pass
+            with self.lock: self.nolimit += 1
             return None
     def run(self, cmd):
         with self.lock:
@@ -596,7 +603,7 @@ def build(a):
         b = store_get(a['store'], k)
         if b is None: miss.append(n)
         else: got[n] = b
-    t3 = time.time(); cpu = 0.0; said = []
+    t3 = time.time(); cpu = 0.0; said = []; nolimit = 0
     if miss:
         os.makedirs(a['work'], exist_ok=True)
         run = Runner(M, a['work'], a['cicc'], a['llvm_as'], opts, a.get('keep'))
@@ -621,6 +628,7 @@ def build(a):
                 got[n] = b; cpu += c
                 if msg.strip() and msg not in said: said.append(msg)
         if bad is not None: raise Refuse(bad)
+        nolimit = run.nolimit
     t4 = time.time()
     parts = []; used = set(M.unames)
     for n in range(len(roots)):
@@ -639,7 +647,8 @@ def build(a):
     t5 = time.time()
     for m in said: sys.stderr.write(m.decode('latin-1'))
     print('kernels=%d from_store=%d compiled=%d jobs=%d definitions=%d declarations=%d shared_functions=%d ptx_bytes=%d read_s=%.1f keys_s=%.1f store_s=%.1f compile_s=%.1f compile_cpu_s=%.0f assemble_s=%.1f total_s=%.1f'
-          % (len(roots), len(roots) - len(miss), len(miss), a['jobs'], ndef, nmod, shared, len(text), t1 - t0, t2 - t1, t3 - t2, t4 - t3, cpu, t5 - t4, t5 - t0))
+          % (len(roots), len(roots) - len(miss), len(miss), a['jobs'], ndef, nmod, shared, len(text), t1 - t0, t2 - t1, t3 - t2, t4 - t3, cpu, t5 - t4, t5 - t0)
+          + (' no_build_limit=%d' % nolimit if nolimit else ''))
 
 def compare(pa, pb):
     A = Part(open(pa, 'rb').read()); B = Part(open(pb, 'rb').read()); da = dict(A.defs); db = dict(B.defs)

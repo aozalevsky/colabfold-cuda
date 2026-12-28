@@ -364,6 +364,7 @@ kslots=""
 if [ "$kern" = 1 ] && kslots="$(mktemp -d "${TMPDIR:-/tmp}/cfw-kslots.XXXXXX")"; then
   export CFW_KSLOTS="$kslots" CFW_KSLOTN="${CFW_KJOBS:-$(nproc 2> /dev/null || echo 2)}"; trap 'rm -rf "$kslots"' EXIT
 fi
+[ "$kern" = 0 ] || [ -n "$kslots" ] || echo "fastbuild: kernel mode: no directory for the slot files in ${TMPDIR:-/tmp}: every unit compiles up to CFW_KJOBS kernels at a time, with no limit for all units together"
 t0=$(date +%s)
 PATH="$shim/bin:$PATH" bash "$build" "$@"; rc=$?
 n() { grep -c -E "^($1) " "$CFW_LOG" || true; }
@@ -381,6 +382,6 @@ if [ "$mode" = verify ]; then
 else
   echo "fastbuild: rc=$rc in $(( $(date +%s) - t0 )) s: $(n HIT) units from the object cache, $(n MISS) compiled and stored ($(n DEV-HIT) of them with the device code from the cache, $(n DEV-MISS) device code compiled and stored, $(n 'DEV-NOKEY|DEV-NOSTORE') without a device key), $(n PASS) by the plain call (not this tool's shape), $(n 'FALLBACK|PARHOST-FALLBACK|BAD|DEV-BAD') fallbacks or failures"
   # (kernel mode: the kernels of the units whose device code was compiled, and the units it was not used for)
-  [ "$kern" = 0 ] || echo "fastbuild: kernel mode: $(sed -n 's/^DEV-MISS .* BY KERNEL: kernels=\([0-9]*\) from_store=\([0-9]*\) compiled=\([0-9]*\) .*/\1 \2 \3/p' "$CFW_LOG" | awk '{k+=$1; s+=$2; c+=$3; u++} END {printf "%d kernels in %d units: %d from the kernel store, %d compiled", k, u, s, c}'); $(n 'KERNELS-OFF|KERNELS-REFUSED') units compiled as a whole instead"
+  [ "$kern" = 0 ] || echo "fastbuild: kernel mode: $(sed -n 's/^DEV-MISS .* BY KERNEL: kernels=\([0-9]*\) from_store=\([0-9]*\) compiled=\([0-9]*\) .*/\1 \2 \3/p' "$CFW_LOG" | awk '{k+=$1; s+=$2; c+=$3; u++} END {printf "%d kernels in %d units: %d from the kernel store, %d compiled", k, u, s, c}'); $(n 'KERNELS-OFF|KERNELS-REFUSED') units compiled as a whole instead$(sed -n 's/^DEV-MISS .* BY KERNEL: .* no_build_limit=\([0-9]*\).*/\1/p' "$CFW_LOG" | awk '{k+=$1} END {if (k) printf "; %d kernels were compiled outside the limit for all units together (CFW_KJOBS: a slot file could not be locked)", k}')"
 fi
 exit $rc

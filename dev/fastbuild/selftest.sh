@@ -459,6 +459,11 @@ else
   kb "$w/fe/fe.s.ll" "$w/K.ptx"; krc=$?; check "cw_kernels.py build: exit $krc; $(grep -o -m 1 'kernels=[0-9]* from_store=[0-9]* compiled=[0-9]*' "$w/kb.out")" [ $krc = 0 ]
   cmpout=$(python3 "$kpy" compare "$w/keep/a.ptx" "$w/K.ptx"); crc=$?; check "  against nvcc's PTX: ${cmpout#compare: }" [ $crc = 0 ]
   kb "$w/fe/fe.s.ll" "$w/K2.ptx"; check "  again: all from the store ($(grep -o -m 1 'kernels=[0-9]* from_store=[0-9]* compiled=[0-9]*' "$w/kb.out")), the same bytes" eval 'cmp -s "$w/K.ptx" "$w/K2.ptx" && grep -q "compiled=0 " "$w/kb.out"'
+  # (the limit for all units of a build: with slot files it holds - no line; with a directory that is not there the kernels are compiled all the same, and the line of counts says how many without the limit)
+  mkdir -p "$w/slots"; CFW_KSLOTS="$w/slots" CFW_KSLOTN=2 kb "$w/fe/fe.s.ll" "$w/K3.ptx" --store "$w/store-s1"; krc=$?
+  check "  with the build's slot files (2): exit $krc, the same bytes, nothing compiled outside the limit" eval '[ $krc = 0 ] && cmp -s "$w/K.ptx" "$w/K3.ptx" && ! grep -q "no_build_limit=" "$w/kb.out"'
+  CFW_KSLOTS="$w/no-such-dir" CFW_KSLOTN=2 kb "$w/fe/fe.s.ll" "$w/K4.ptx" --store "$w/store-s2"; krc=$?
+  check "  with slot files that cannot be locked: exit $krc, the same bytes, and the line says so ($(grep -o -m 1 'no_build_limit=[0-9]*' "$w/kb.out"))" eval '[ $krc = 0 ] && cmp -s "$w/K.ptx" "$w/K4.ptx" && grep -q "no_build_limit=[1-9]" "$w/kb.out"'
   # (a variable that one kernel writes and another reads, which the front end's IR of CUDA source does not hold: put there by hand)
   guard() { python3 -I - "$w/fe/fe.s.ll" "$1" "$2" <<'PY'
 import sys, re
