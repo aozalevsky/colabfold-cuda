@@ -209,13 +209,15 @@ inline void processSettings(int& argc, char** argv) {
 // -1 = unmanaged (legacy ports such as AF2/EF2 until ported; preserves their existing behavior, denies new opt-ins)
 //  0 = managed plain (native CUDA math at the selected precision; no software function replacements or env overrides)
 //  1 = managed --approx / --approx=1 (explicit opt-in for software function approximations such as fast attention exp2)
-//  2 = managed --approx=2 (experimental opt-in approximations; inherits level 1, orthogonal to --no-fp8)
+//  2 = managed --approx=2 (experimental opt-in approximations; inherits level 1, orthogonal to --no-fp8; full MSA + unmerged trunk)
+//  3 = managed --approx=3 (research-only workload reductions such as late MSA row reduction and trunk key merging; inherits level 2)
 namespace lfmath {
 inline LF_TLS int APPROX_MODE = -1;
 inline bool approxManaged() { return APPROX_MODE >= 0; }
 inline int approxLevel() { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
 inline bool allowApprox() { return APPROX_MODE > 0; }
 inline bool allowApprox2() { return APPROX_MODE >= 2; }
+inline bool allowReducedWork() { return APPROX_MODE >= 3; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
@@ -224,7 +226,7 @@ inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now lau
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
-inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 2 ? 2 : lv); }
+inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 3 ? 3 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {
@@ -554,13 +556,14 @@ inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attent
   }
   return need <= cap[slot] ? buf[slot] : nullptr;
 }
-// (#1223b: early-pass TRUNK_COARSE TriangleAttention key-axis merging; AF3_TRIA_KG: 0=off, 1=1:1 identity self-test, 2=2:1, 4=4:1 [default under --approx=2])
+// (#1223b: early-pass TRUNK_COARSE TriangleAttention key-axis merging; restricted to --approx=3 research via allowReducedWork();
+//  AF3_TRIA_KG: 0=off, 1=1:1 identity self-test, 2=2:1, 4=4:1, 8=8:1 [default under --approx=3; strictly 0 at levels 0..2])
 // Prior credit: PLUMB issue #2 (2:1 neighboring-k pooling proposal/offline test), AZ-AGY #841 (pooled-Z k weighting), @hat8 #866 a77065a4 (segLen>=2 keepEnds).
 inline bool triKeyExplicitEnv() {
   static const bool v = getenv("AF3_TRIA_KG") != nullptr;
   return v;
 }
-inline int triKeyGroupEnv() {
+inline int triKeyGroupEnvRaw() {
   static const int v = [] {
     const char* s = getenv("AF3_TRIA_KG");
     if (!s || !*s) return -1;
@@ -573,8 +576,12 @@ inline int triKeyGroupEnv() {
   }();
   return v;
 }
+inline int triKeyGroupEnv() {
+  return lfmath::allowReducedWork() ? triKeyGroupEnvRaw() : 0;
+}
 inline int triKeyGroupFor(int n) {
-  const int e = triKeyGroupEnv();
+  if (!lfmath::allowReducedWork()) return 0;
+  const int e = triKeyGroupEnvRaw();
   if (e >= 0) return e;
   return (n >= 768) ? 8 : 4;
 }

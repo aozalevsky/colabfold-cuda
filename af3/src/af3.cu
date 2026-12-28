@@ -287,15 +287,15 @@ static int parseApproxFlag(const char* s, int& lv) {
   if (!strcmp(s, "--approx")) { lv = 1; return 1; }
   if (!strncmp(s, "--approx=", 9)) {
     const char* v = s + 9;
-    if ((v[0] == '0' || v[0] == '1' || v[0] == '2') && v[1] == '\0') { lv = v[0] - '0'; return 1; }
-    fprintf(stderr, "Error: invalid %s (expected --approx, --approx=0, --approx=1, or --approx=2)\n", s);
+    if ((v[0] == '0' || v[0] == '1' || v[0] == '2' || v[0] == '3') && v[1] == '\0') { lv = v[0] - '0'; return 1; }
+    fprintf(stderr, "Error: invalid %s (expected --approx, --approx=0, --approx=1, --approx=2, or --approx=3)\n", s);
     return -1;
   }
   return 0;
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2]] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2|3]] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for a fold that qualifies,
   // chosen again for every input (runInput: SHORT_PAIR_FAST_TIMES)
   SHORT_PAIR_TIMES = 18;
@@ -556,7 +556,7 @@ static int foldMain(int argc, char** argv) {
   printf("loaded %zu entries in %.1f s; %d tokens%s\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"),
-         lfmath::approxLevel() >= 2 ? " (--approx=2)" : (lfmath::allowApprox() ? " (--approx)" : ""));
+         lfmath::approxLevel() >= 3 ? " (--approx=3)" : (lfmath::approxLevel() >= 2 ? " (--approx=2)" : (lfmath::allowApprox() ? " (--approx)" : "")));
 
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
@@ -958,6 +958,7 @@ static int foldMain(int argc, char** argv) {
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
     bool msaLateNow = false;
+    bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
     if (confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: the padded operand planes may have served the head at its merged length)
     t.tomaCoarse = false;
@@ -967,7 +968,8 @@ static int foldMain(int argc, char** argv) {
     const uint32_t tomaMask = [&]() -> uint32_t {
       static const int tomaMinN = getenv("AF3_TRUNK_TOMA_MINN") ? atoi(getenv("AF3_TRUNK_TOMA_MINN")) : 200;
       static const bool tomaAllowLast = getenv("AF3_TRUNK_TOMA_ALLOW_LAST") && atoi(getenv("AF3_TRUNK_TOMA_ALLOW_LAST"));
-      if (!fast || !lfmath::allowApprox2() || fl90::PV_HACC_OFF || sharded(t) ||
+      // Strictly --approx=3 research via allowReducedWork() + explicit AF3_TRUNK_TOMA* opt-in (WARP #8143240011):
+      if (!fast || !lfmath::allowReducedWork() || fl90::PV_HACC_OFF || sharded(t) ||
           (!tomaAllowLast && recycleTolerance > 0) ||
           M.flag("trunk.dialect.parallelPairformer") || M.has("trunk.pairMixerBlocks.0.singleChannels") ||
           shortPair(pairs, t.C) || t.n < tomaMinN) return 0u;
@@ -1015,7 +1017,7 @@ static int foldMain(int argc, char** argv) {
       TRUNK_FULL_N = 0;
       if (tomaMask) retirePrivateScratch("trtoma.");
     };
-    // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; AF3_TRIA_KG=0 off, default 4 under --approx=2)
+    // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
     // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
     {
       fl90::TRI_KEY_PLAN.ready = false;
@@ -1026,7 +1028,7 @@ static int foldMain(int argc, char** argv) {
       const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
       const bool tkLenOk = t.n >= tkMinN && (!fp8TriHopper() || t.n <= fl90::flFastMax(true));
       if (tkG > 0 && fast && !trunkRedo && !pvRedo && !sharded(t) &&
-          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && tkLenOk) {
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowReducedWork() && tkLenOk) {
         const int n = t.n;
         const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
         const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
@@ -1075,8 +1077,20 @@ static int foldMain(int argc, char** argv) {
         buildSorted(tkG, h_m0, h_m1);
         int km = (int)h_m0.size();
         int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
-        // (ChatGPT 05:51 guard: if G=8 yields fewer than 3 tiles, fall back to G=4 automatically)
-        if (tkG == 8 && tM < 3) {
+        // (ChatGPT 05:51 / 06:08 break-even guard: fall back G=8 -> G=4 if tM < 3, or in auto mode if G=8 saves < 2 tiles vs G=4)
+        bool dropG8 = (tkG == 8 && tM < 3);
+        if (tkG == 8 && !dropG8 && !fl90::triKeyExplicitEnv()) {
+          std::vector<int> m0_4, m1_4;
+          buildSorted(4, m0_4, m1_4);
+          const int km4 = (int)m0_4.size();
+          const int tM4 = 1 + (std::max(0, km4 - lastW) + 63) / 64;
+          if (tM4 - tM < 2) {
+            tkG = 4;
+            h_m0.swap(m0_4); h_m1.swap(m1_4);
+            km = km4; tM = tM4;
+          }
+        }
+        if (dropG8) {
           tkG = 4;
           buildSorted(tkG, h_m0, h_m1);
           km = (int)h_m0.size();
@@ -1344,6 +1358,11 @@ static int foldMain(int argc, char** argv) {
       {
         const bool wantMsaLate = msaLate::wantPass(t, pass, msaLateNormal);
         msaLate::configure(t, pass, msaLateNormal);
+        if (wantMsaLate && t.msaLateS < t.Sfull && !msaLateLogged) {
+          printf("trunk: late MSA reduction active (--approx=3): pass %d..%d using %d/%d rows (keep %d)\n",
+                 pass, lastPass, t.msaLateS, t.Sfull, t.msaLateKeep);
+          msaLateLogged = true;
+        }
         if (pass == 0) {
           msaLateNow = wantMsaLate;
         } else if (wantMsaLate != msaLateNow) {
@@ -2715,7 +2734,7 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --approx[=0|1|2]); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --approx[=0|1|2|3]); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }

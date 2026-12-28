@@ -1664,7 +1664,6 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
         const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
         if (tkSlot >= 0 && p.tkG == 8) {
-          const uint32_t sw = (uint32_t)(2 * (tkSlot & 1) + (wiw >> 1));
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             float a0 = vs * acc[4 * nb],     a1 = vs * acc[4 * nb + 1];
@@ -1674,7 +1673,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8); b0v += __shfl_xor_sync(~0u, b0v, 16);
             b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8); b1v += __shfl_xor_sync(~0u, b1v, 16);
             if ((lane & 28) == 0) {
-              const uint32_t hBase = (uint32_t)(nb >> 2) * 512u + (((uint32_t)(nb & 3) ^ sw) << 4) + 4u * q;
+              const uint32_t hBase = (uint32_t)(nb >> 2) * 512u + ((uint32_t)(nb & 3) << 4) + 4u * q;
               *reinterpret_cast<uint32_t*>(Ys + hBase + (uint32_t)wiw * 64u)       = rndW(packH(a0 * 0.125f, a1 * 0.125f));
               *reinterpret_cast<uint32_t*>(Ys + hBase + (uint32_t)(4 + wiw) * 64u) = rndW(packH(b0v * 0.125f, b1v * 0.125f));
             }
@@ -2104,7 +2103,6 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
           if (tkSlot >= 0 && p.tkG == 8) {
-            const uint32_t sw = (uint32_t)(2 * (tkSlot & 1) + (wiw >> 1));
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
               const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
@@ -2115,7 +2113,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               b0v += __shfl_xor_sync(~0u, b0v, 4); b0v += __shfl_xor_sync(~0u, b0v, 8); b0v += __shfl_xor_sync(~0u, b0v, 16);
               b1v += __shfl_xor_sync(~0u, b1v, 4); b1v += __shfl_xor_sync(~0u, b1v, 8); b1v += __shfl_xor_sync(~0u, b1v, 16);
               if ((lane & 28) == 0) {
-                const uint32_t hBase = (uint32_t)(nb >> 2) * 512u + (((uint32_t)(nb & 3) ^ sw) << 4) + 4u * q;
+                const uint32_t hBase = (uint32_t)(nb >> 2) * 512u + ((uint32_t)(nb & 3) << 4) + 4u * q;
                 uint32_t wLo = packH(a0 * 0.125f, a1 * 0.125f);
                 uint32_t wHi = packH(b0v * 0.125f, b1v * 0.125f);
                 if constexpr (!K8 && KVRND) {

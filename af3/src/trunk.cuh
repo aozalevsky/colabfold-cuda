@@ -949,7 +949,21 @@ inline void rows(Trunk& t, const std::vector<int>& chosen, const std::vector<int
 }  // namespace opm0r
 
 namespace msaLate {
-inline int targetS() { static const int v = getenv("AF3_MSA_LATE_S") ? std::max(0, atoi(getenv("AF3_MSA_LATE_S"))) : 256; return v; }
+// (#882: late-pass MSA row reduction, strictly restricted to --approx=3 via lfmath::allowReducedWork().
+//  Levels 0..2 always enforce full MSA rows regardless of AF3_MSA_LATE_S in the environment.
+//  Under --approx=3, defaults to 256 rows (AF3_MSA_LATE_S=0 restores full rows independently).)
+inline int targetSEnvRaw() {
+  static const int v = [] {
+    const char* s = getenv("AF3_MSA_LATE_S");
+    return (s && *s) ? std::max(0, atoi(s)) : -1;
+  }();
+  return v;
+}
+inline int targetS() {
+  if (!lfmath::allowReducedWork()) return 0;
+  const int e = targetSEnvRaw();
+  return e >= 0 ? e : 256;
+}
 inline int passStart() { static const int v = getenv("AF3_MSA_LATE_PASS") ? std::max(0, atoi(getenv("AF3_MSA_LATE_PASS"))) : 2; return v; }
 inline int keepPrefix() { static const int v = getenv("AF3_MSA_LATE_KEEP") ? std::max(1, atoi(getenv("AF3_MSA_LATE_KEEP"))) : 64; return v; }
 inline bool ht() { static const bool v = !(getenv("AF3_MSA_LATE_HT") && !atoi(getenv("AF3_MSA_LATE_HT"))); return v; }
@@ -960,7 +974,7 @@ inline bool usable(const Trunk& t, bool normalRetry = true) {
   if (!enabled() || t.native || t.mcOn || sharded(t) || M.flag("trunk.dialect.chaiMsaFeatures")
       || M.flag("trunk.dialect.groupedOuterProduct") || M.flag("trunk.dialect.msaUpdateBeforeOuterProduct")
       || M.flag("trunk.dialect.msaFree")) return false;
-  if (!identity() && (!lfmath::allowApprox2() || !normalRetry || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) return false;
+  if (!identity() && (!lfmath::allowReducedWork() || !normalRetry || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) return false;
   return true;
 }
 inline int computeKeep(const Trunk& t) {
@@ -1452,6 +1466,11 @@ recycleEmbedK(zs::T* pair, const float* __restrict__ left, const float* __restri
 }
 }   // namespace emb572
 
+namespace opm0 {
+inline bool usable(const Trunk& t);
+template <class T> inline uint32_t sig(const Trunk& t);
+}
+
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>
 void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -1643,7 +1662,10 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   float* fromTarget = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
   linear<float, float>(t.targetFeat, fromTarget, n, t.F, t.Cm, E + "extraMsaTargetFeat");
-  const bool embedLate = t.msaLateActive && (!msaLate::k0Exact() || (t.opm0Have && t.opm0Dcap > 0 && t.opm0Rel == SCRATCH_RELEASES && t.opm0Gpu));
+  static const bool opm0Check = getenv("AF3_OPM0_CHECK") && atoi(getenv("AF3_OPM0_CHECK"));
+  const bool embedLate = t.msaLateActive && (!msaLate::k0Exact() || (
+      !opm0Check && t.opm0Have && t.opm0Dcap > 0 && t.opm0Rel == SCRATCH_RELEASES && t.opm0Gpu
+      && (!t.drawn || t.opm0Elig > 0) && opm0::usable(t) && t.opm0Sig == opm0::sig<T>(t)));
   const int embedS = embedLate ? t.msaLateS : t.S;
   size_t rows = (size_t)embedS * n;
   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);

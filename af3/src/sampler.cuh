@@ -1482,9 +1482,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             const int spanLen = en - st + 1;
             // (#839, Danial Gharaie) Finish a short ToMA prefix in the 1-step head while the host captures
             // the unmerged tail, saving one 4-step graph capture; gated by workload rows so long lengths keep
-            // the 4-step unrolled ToMA loop (AF3_TOMA_HEAD_MAXR=0 disables, default 3200 8-bit / 2240 16-bit).
+            // the 4-step unrolled ToMA loop (AF3_TOMA_HEAD_MAXR=0 disables, default 7040 for both precisions).
             static const int maxREnv = getenv("AF3_TOMA_HEAD_MAXR") ? atoi(getenv("AF3_TOMA_HEAD_MAXR")) : -1;
-            const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : (fp8TriHopper() ? 4000u : 2240u);
+            const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : 7040u;
             const size_t tomaRows = (size_t)std::max(5, ns) * (size_t)dfOpt->n;
             const bool finishToma = ((phToma && cuts[ci] == c0) || (!phToma && phAtoma && cuts[ci] == cAtom)) &&
                                     cuts[ci] <= steps && spanLen <= 36 && tomaRows <= maxR;
