@@ -66,3 +66,6 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
   else { if (pairBf16 && zs::F16 && PAIR_BF16) go(std::integral_constant<int, 4>{}, BO{}); else if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
 }
 }  // namespace f8a
+
+#define TCI8CK_IMPL
+#include "tci8ck.cuh"
