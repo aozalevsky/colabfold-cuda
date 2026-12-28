@@ -981,8 +981,16 @@ static int foldMain(int argc, char** argv) {
     bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
-    fl90::SPARSE_CALLS = 0;
-    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) (void)fl90::spBufDev();   // pre-capture deterministic scratch
+    fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) {
+      (void)fl90::spBufDev();   // pre-capture deterministic scratch
+      if (fl90::spLm64Env() > 0 && t.n <= 2048) {
+        const int r4All = (t.n + 3) & ~3;
+        const int bD0 = (t.n + 7) & ~7;
+        (void)fl90::lm64Scratch(0, (size_t)r4All * 32768u);
+        (void)fl90::lm64Scratch(1, (size_t)4 * 64u * (size_t)bD0 * sizeof(half));
+      }
+    }
     if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
@@ -1316,12 +1324,13 @@ static int foldMain(int argc, char** argv) {
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          const bool prevSp = fl90::SPARSE_PASS;
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
           if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
-          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
+          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer() || (wantSp && !prevSp)) {
             recycledEagerly = false;
           }
         }
@@ -1462,10 +1471,12 @@ static int foldMain(int argc, char** argv) {
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
-    if (fl90::SPARSE_CALLS && getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
+    if ((fl90::SPARSE_CALLS || fl90::SPARSE_DENSE_CALLS) && getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
       const int spTr = atoi(getenv("AF3_FL_SP_TRACE"));
-      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d calls=%u\n", t.n, fl90::spModeEnv(), fl90::SPARSE_CALLS);
-      if (spTr >= 2) {
+      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u plain_sparse=%u dense=%u\n",
+              t.n, fl90::spModeEnv(), fl90::spLm64Env(),
+              fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
+      if (spTr >= 2 && fl90::SPARSE_CALLS) {
         uint32_t hSp[16 + 4 * 32] = {};
         CK(cudaStreamSynchronize(STREAM));
         CK(cudaMemcpy(hSp, fl90::spBufDev(), sizeof(hSp), cudaMemcpyDeviceToHost));
@@ -1475,8 +1486,8 @@ static int foldMain(int argc, char** argv) {
           for (uint32_t qq = 0; qq < tilesT; ++qq)
             popSum += (unsigned)__builtin_popcount(hSp[16u + hh * 32u + qq]);
         const double avgKeep = tilesT ? (double)popSum / (4.0 * (double)tilesT) : 0.0;
-        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
-                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], avgKeep, tilesT,
+        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
+                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], avgKeep, tilesT,
                 hSp[16], tilesT ? hSp[16u + tilesT - 1u] : 0u);
         if (spTr >= 3) {
           for (uint32_t hh = 0; hh < 4u; ++hh) {

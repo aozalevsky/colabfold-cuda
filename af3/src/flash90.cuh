@@ -139,7 +139,7 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
-  SPARSE_CALLS = 0;
+  SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
   V8T_MISS = false;
   void* vp = nullptr;
   CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
@@ -1385,7 +1385,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   }
   __syncthreads();
   PDL_WAIT();
-  uint32_t ph = 0u, localBad = 0u;
+  uint32_t ph = 0u, localBad = 0u, localMixed = 0u;
   for (int kt0 = 0; kt0 < tiles; kt0 += 8, ph ^= 1u) {
     const int cnt = (tiles - kt0 < 8) ? (tiles - kt0) : 8;
     if (tid == 0) {
@@ -1461,6 +1461,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
             } else if (subBadSub) {
               bh = __ushort_as_half(0x7e00u);
             } else {
+              if (cFinSub < subCnt) localMixed |= (1u << kt);
               const float bLse = rmxSub + log2f(esumSub);
               const float bMean = sFinSub / (float)cFinSub + log2f((float)subCnt);
               const float alpha = (float)lmAlphaPct * 0.01f;
@@ -1519,6 +1520,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
               if (subCnt <= 0 || (!bad && (!hf || cf == 0 || eS <= 0.f))) bh = __ushort_as_half(0xfc00u);
               else if (bad) bh = __ushort_as_half(0x7e00u);
               else {
+                if (cf < subCnt) localMixed |= (1u << kt);
                 const float bLse = rmxS + log2f(eS);
                 const float bMean = sFS / (float)cf + log2f((float)subCnt);
                 bh = __float2half_rn(alpha * bLse + (1.f - alpha) * bMean);
@@ -1551,6 +1553,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
     }
   }
   if (localBad) atomicOr(&sMeta[0], 1u);
+  if (localMixed) atomicOr(&sMeta[2], localMixed);
   __syncthreads();
 
   // Tile-level true-mass log2 LSE: log2(sum_{r,k} 2^{B[r,k]} / (qcnt * 64)).
@@ -7886,7 +7889,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               constexpr size_t SMEM_SP = SMEM_P8 + 64;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
-              if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+              if constexpr (BTV) ++BIAST16_LAUNCHES;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -12813,8 +12816,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 4u},
                                   CU_TENSOR_MAP_SWIZZLE_64B, l2pEnum(2));
               }
+              bool spRan16 = false;
               if (sp16WillRun(p, pvHaccMode16)) {
-                if (spLm64Env() > 0 && useBlk32k && n <= 2048 && at == 0 && (int)r == n) {
+                if (spLm64Env() > 0) {
+                  if (useBlk32k && n <= 2048 && at == 0 && (int)r == n) {
                   const int r4All = (n + 3) & ~3;
                   const size_t lmBlkBytes = (size_t)r4All * 32768u;
                   const int biasD0 = p.biasT ? ((n + 7) & ~7) : 64;
@@ -12847,16 +12852,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      { 128, (uint64_t)n * 128 },
                                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
                   }
-                  launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), false);
+                    launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), false);
+                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; spRan16 = true;
+                  }
                 } else {
                   const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
                   launchSpSel(p, static_cast<const void*>(qkvg),
                               useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
                               qLay16, -1, false);
+                  p.qBias = reinterpret_cast<const float*>(spBufDev());
+                  ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16 = true;
                 }
-                p.qBias = reinterpret_cast<const float*>(spBufDev());
-                ++SPARSE_CALLS;
               }
+              if (!spRan16 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
               if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16, hPair);
               else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16, hPair);
               else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16, hPair);
@@ -12869,20 +12878,23 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
               p.items = qtp3 * rg4 * heads;
               p.biasT = bt16G.armed;
-              if (sp16WillRun(p, pvHaccMode16)) {
+              bool spRan16_3 = false;
+              if (sp16WillRun(p, pvHaccMode16) && spLm64Env() <= 0) {
                 const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
                 launchSpSel(p, static_cast<const void*>(qkvg),
                             useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
                             qLay16, -1, false);
                 p.qBias = reinterpret_cast<const float*>(spBufDev());
-                ++SPARSE_CALLS;
+                ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16_3 = true;
               }
+              if (!spRan16_3 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
               if (last <= 16) streamRows16_4x3<16>(p, sms, useRh, pvHaccMode16);
               else if (last <= 32) streamRows16_4x3<32>(p, sms, useRh, pvHaccMode16);
               else if (last <= 48) streamRows16_4x3<48>(p, sms, useRh, pvHaccMode16);
               else streamRows16_4x3<BK>(p, sms, useRh, pvHaccMode16);
               continue;
             }
+            if (SPARSE_PASS) ++SPARSE_DENSE_CALLS;
             const bool oddSolo16 = sOddSolo && ((qt1 & 1) != 0);
             const int ef16Ovr = (n > flFastMax(false) && !getenv("AF3_FL_S16_EF")) ? longEfEnv : -1;
             if (last <= 16) streamRows16_4x2<16>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
@@ -13059,8 +13071,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 const int nTri = (4 - (qt1 % 4)) % 4;
                 p.items = ((qt1 - 3 * nTri) / 4 + nTri) * rg4 * heads;
                 const int lastW8 = (last <= 16) ? 16 : (last <= 32) ? 32 : (last <= 48) ? 48 : BK;
+                bool spRan8 = false;
                 if (sp8WillRun(p, lastW8, pvHaccMode8)) {
                   if (spLm64Env() > 0) {
+                    if (n <= 2048 && at == 0 && (int)r == n) {
                     const int rg4All = kv8pRows(v8tL) >> 2;
                     const size_t lmKvBytes = (size_t)4 * (size_t)rg4All * 16384u;
                     const size_t lmBBytes = p.biasT ? ((size_t)heads * 64u * (size_t)biasD0 * sizeof(half))
@@ -13088,14 +13102,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      { 128, (uint64_t)n * 128 },
                                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
                     }
-                    launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), true);
+                      launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), true);
+                      p.qBias = reinterpret_cast<const float*>(spBufDev());
+                      ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; spRan8 = true;
+                    }
                   } else {
                     const int qLay8 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (qCompact ? 4 : 0) | (p.kv8p ? 8 : 0) | (1 << 5);
                     launchSpSel(p, static_cast<const void*>(qkvg), static_cast<const void*>(v8tBuf), qLay8, -1, true);
+                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan8 = true;
                   }
-                  p.qBias = reinterpret_cast<const float*>(spBufDev());
-                  ++SPARSE_CALLS;
                 }
+                if (!spRan8 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
                 if (last <= 16) streamRows8_4x4<16>(p, sms, useRh8, pvHaccMode8);
                 else if (last <= 32) streamRows8_4x4<32>(p, sms, useRh8, pvHaccMode8);
                 else if (last <= 48) streamRows8_4x4<48>(p, sms, useRh8, pvHaccMode8);
@@ -13103,6 +13121,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
               if (use4x3_8) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
+                if (SPARSE_PASS) ++SPARSE_DENSE_CALLS;
                 PV_HACC_USED = true;
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
@@ -13113,6 +13132,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else streamRows8_4x3<BK>(p, sms, useRh8, pvHaccMode8);
                 continue;
               }
+              if (SPARSE_PASS) ++SPARSE_DENSE_CALLS;
               const bool oddSolo8 = sOddSolo && ((qt1 & 1) != 0);
               const int ef8Ovr = (n > flFastMax(true) && !getenv("AF3_FL_S8_EF")) ? longEfEnv : -1;
               p.pv8t = false;
