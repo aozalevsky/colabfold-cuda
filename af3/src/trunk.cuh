@@ -7,6 +7,7 @@
 #include "msapwa90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
+#include "fp8pair.h"
 #include "../../cpp/featurise/msa_draw.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
@@ -396,6 +397,9 @@ struct Trunk {
   float *prevPair, *prevSingle;
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
+  bool tomaCoarse = false;             // alternating-pass 2:1 Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK)
+  bool tomaRetire = false;             // retire trtoma.* private scratch right after the last coarse unpool
+  std::vector<uint8_t> tomaExtraKeep1; // Pass-0 distogram interface/pocket 1:1 promoted residues (AF3_TRUNK_TOMA_IFACE)
   int* msaRows; float* deletion;
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
   // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
@@ -5451,11 +5455,12 @@ void pairformerBlock(Trunk& t, int k, const std::string& nextB = "") {
 // (#848) pairformerBlock with the overflow flag read between its pair updates and its single track, and the pair updates repeated alone on a hit.
 // False: not taken (no room for the pair's copy, or a form of the pass this does not cover), the caller runs the plain block
 template <class T>
-bool pairformerBlockLooked(Trunk& t, int k) {
-  const size_t pairs = (size_t)t.n * t.n;
-  if (!PAIR16 || sharded(t) || fl90::PV_HACC_OFF || !fl90::PV_HACC_USED || capturingNow() || shortPair(pairs, t.C) || M.flag("trunk.dialect.parallelPairformer")) return false;
+bool pairformerBlockLookedAt(float* pair, float* single, const float* pairMask, const float* seqMask,
+                             int n, int C, int Cs, int k, bool swap, bool divide, bool isSharded) {
+  const size_t pairs = (size_t)n * n;
+  if (!PAIR16 || isSharded || fl90::PV_HACC_OFF || !fl90::PV_HACC_USED || capturingNow() || shortPair(pairs, C) || M.flag("trunk.dialect.parallelPairformer")) return false;
   const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
-  const size_t bytes = pairs * t.C * 2;
+  const size_t bytes = pairs * C * 2;
   char* keep = scratchNamed<char>("pvblk.pair", bytes, false);
   SCRATCH_ASKED.erase("pvblk.pair");               // (pass 0 only: not for the capture to size)
   if (!keep) return false;
@@ -5463,8 +5468,8 @@ bool pairformerBlockLooked(Trunk& t, int k) {
   if (!before) CK(cudaMallocHost(&before, sizeof(unsigned)));
   *before = 0u;
   CK(cudaMemcpyAsync(before, fl90::pvOvfPtr(), sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaMemcpyAsync(keep, t.pair, bytes, cudaMemcpyDeviceToDevice, STREAM));
-  pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, false);     // (its first tin90K makes the block before's pair logits, as ever)
+  CK(cudaMemcpyAsync(keep, pair, bytes, cudaMemcpyDeviceToDevice, STREAM));
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, false);     // (its first tin90K makes the block before's pair logits, as ever)
   static LF_TLS int force = getenv("AF3_PV_FORCE_BLK") ? atoi(getenv("AF3_PV_FORCE_BLK")) : 0;
   bool hit = fl90::pvFlagNow() != 0u;
   if (force > 0) { --force; hit = true; }
@@ -5472,15 +5477,19 @@ bool pairformerBlockLooked(Trunk& t, int k) {
     fprintf(stderr, "note: a pair attention left the half range in block %d of the trunk's first pass; that block ran again in FP32\n", k);
     tin90::stLateFlush();                          // (the block before's single track, if it still waits for its place in this one)
     fl90::pvFlagClear();                           // (no kernel of the single track raises it)
-    CK(cudaMemcpyAsync(t.pair, keep, bytes, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(pair, keep, bytes, cudaMemcpyDeviceToDevice, STREAM));
     fl90::PV_HACC_OFF = true;
-    pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, false);
+    pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, false);
     fl90::PV_HACC_OFF = false;
     fl90::PV_BLK_REDONE = true;
   }
   if (bytes >= (size_t)1 << 29) releaseScratchStream({"pvblk.pair"});      // (from ~1,450 tokens on the copy is not kept between folds; ChatGPT)
-  scheduleSingleTrack<T>(t.pair, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
+  scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, nullptr);
   return true;
+}
+template <class T>
+bool pairformerBlockLooked(Trunk& t, int k) {
+  return pairformerBlockLookedAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs, k, t.swap, t.divide, sharded(t));
 }
 
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
@@ -5953,6 +5962,214 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   return out;
 }
 
+// Classify tokens that must stay 1:1 under Trunk-ToMA (masked, ligands, DNA, RNA, modified, covalently bonded).
+inline void tomaBaseKeep1(int n, std::vector<uint8_t>& keep1, std::vector<uint8_t>* nonProtOut = nullptr) {
+  const float* seqM = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMLen = seqM ? M.at("batch.seqMask").length : 0;
+  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  keep1.assign(n, 0);
+  if (nonProtOut) nonProtOut->assign(n, 0);
+  for (int i = 0; i < n; ++i) {
+    const bool masked = (seqM && (size_t)i < seqMLen && seqM[i] <= 0.f);
+    const bool nonProt = (isLig && isLig[i]) || (isDna && isDna[i]) || (isRna && isRna[i]) || (isMod && isMod[i]);
+    if (masked || nonProt) keep1[i] = 1;
+    if (nonProtOut && !masked && nonProt) (*nonProtOut)[i] = 1;
+  }
+  for (const char* bk : { "batch.bondMatrix", "batch.declaredBondMatrix" }) {
+    if (M.has(bk) && M.at(bk).length == (size_t)n * n) {
+      const float* bm = M.f(bk);
+      for (int i = 0; i < n; ++i) {
+        if (keep1[i]) continue;
+        for (int j = 0; j < n; ++j) if (j != i && bm[(size_t)i * n + j] != 0.f) { keep1[i] = 1; break; }
+      }
+    }
+  }
+}
+// Build 2:1 contiguous same-chain standard protein groups for Trunk-ToMA (--toma).
+// Preserves ligands, DNA, RNA, modified/covalently-bonded/masked tokens, Pass-0 interface/pocket residues,
+// chain boundaries, and odd tails 1:1.
+inline int tomaPlanGroups(int n, std::vector<int>& grpTok0, std::vector<int>& grpTok1,
+                          const std::vector<uint8_t>* extraKeep1 = nullptr) {
+  const int* asym = M.has("batch.features.asymId") ? M.i("batch.features.asymId")
+                  : (M.has("batch.asymId") ? M.i("batch.asymId") : nullptr);
+  const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
+  std::vector<uint8_t> keep1;
+  tomaBaseKeep1(n, keep1);
+  if (extraKeep1 && (int)extraKeep1->size() == n) {
+    for (int i = 0; i < n; ++i) if ((*extraKeep1)[i]) keep1[i] = 1;
+  }
+  grpTok0.clear(); grpTok1.clear();
+  grpTok0.reserve(n); grpTok1.reserve(n);
+  for (int i = 0; i < n; ) {
+    if (keep1[i]) {
+      grpTok0.push_back(i); grpTok1.push_back(-1);
+      ++i; continue;
+    }
+    int segEnd = i + 1;
+    while (segEnd < n && !keep1[segEnd] &&
+           (!asym || asym[segEnd] == asym[i]) &&
+           (!resIdx || resIdx[segEnd] == resIdx[segEnd - 1] + 1)) ++segEnd;
+    int p = i;
+    while (p + 1 < segEnd) {
+      grpTok0.push_back(p); grpTok1.push_back(p + 1);
+      p += 2;
+    }
+    while (p < segEnd) {
+      grpTok0.push_back(p); grpTok1.push_back(-1);
+      ++p;
+    }
+    i = segEnd;
+  }
+  return (int)grpTok0.size();
+}
+inline bool tomaWorthCoarsening(int n, int m) {
+  return m >= 16 && (n - m) >= std::max(8, n / 10);
+}
+inline bool tomaEligibleShape(int n, int m, int C, int Cs, bool p16) {
+  if (!tomaWorthCoarsening(n, m)) return false;
+  const size_t cPairBytes = (size_t)m * m * C * (p16 ? 2 : 4);
+  const size_t need = cPairBytes + (size_t)m * Cs * 8 + (size_t)m * m * 4 + (size_t)m * 12;
+  return roomFor(need, { "trtoma.pairC", "trtoma.singleC", "trtoma.singleC0",
+                         "trtoma.pmaskC", "trtoma.smaskC", "trtoma.g0", "trtoma.g1" });
+}
+// Pass-0 Adaptive Interface & Pocket Protection (AF3_TRUNK_TOMA_IFACE default 1):
+// After full-res Pass 0, projects inter-chain protein-protein pairs (asym[i] != asym[j]) and protein-nonprotein
+// strips through trunk.distogram (~0.01-0.2 ms once on Pass 0; 0 ms on single-chain monomers) to compute per-residue
+// max P(d < 12 A), promoting top interface/pocket residues (+-1 same-chain neighbors) to 1:1 via t.tomaExtraKeep1.
+inline void tomaComputePocket(Trunk& t) {
+  static const int ifaceEnv = getenv("AF3_TRUNK_TOMA_IFACE") ? atoi(getenv("AF3_TRUNK_TOMA_IFACE")) : 1;
+  if (ifaceEnv <= 0) return;
+  if (!M.has("trunk.distogram.bins") || !M.has("trunk.distogram.halfLogits")) return;
+  const int n = t.n;
+  const int* asym = M.has("batch.features.asymId") ? M.i("batch.features.asymId")
+                  : (M.has("batch.asymId") ? M.i("batch.asymId") : nullptr);
+  const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
+  const float* seqM = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMLen = seqM ? M.at("batch.seqMask").length : 0;
+  std::vector<uint8_t> keep1, nonProt;
+  tomaBaseKeep1(n, keep1, &nonProt);
+  std::vector<int> protIdx, ligIdx;
+  protIdx.reserve(n); ligIdx.reserve(n);
+  for (int i = 0; i < n; ++i) {
+    if (!keep1[i]) protIdx.push_back(i);
+    if (nonProt[i]) ligIdx.push_back(i);
+  }
+  if (protIdx.empty()) return;
+  const int nProt = (int)protIdx.size(), nLig = (int)ligIdx.size();
+  const int bins = (int)M.meta("trunk.distogram.bins");
+  if (bins < 3) return;
+  struct ScoreGroup { std::vector<int> qToks; std::vector<int> kToks; };
+  std::vector<ScoreGroup> groups;
+  if (asym) {
+    std::map<int, std::vector<int>> chainProt;
+    for (int i : protIdx) chainProt[asym[i]].push_back(i);
+    const bool multiChain = chainProt.size() > 1;
+    if (multiChain || nLig > 0) {
+      for (auto& [cid, qv] : chainProt) {
+        std::vector<int> kv;
+        kv.reserve(n);
+        for (int j = 0; j < n; ++j) {
+          if (seqM && (size_t)j < seqMLen && seqM[j] <= 0.f) continue;
+          if ((multiChain && asym[j] != cid) || nonProt[j]) kv.push_back(j);
+        }
+        if (!qv.empty() && !kv.empty()) groups.push_back({ std::move(qv), std::move(kv) });
+      }
+    }
+  } else if (nLig > 0) {
+    groups.push_back({ protIdx, ligIdx });
+  }
+  if (groups.empty()) return;
+
+  constexpr float cutoffA = 12.0f, minP = 0.15f;
+  constexpr int flank = 1;
+  static const bool tomaSay = getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY"));
+  const int maxCore = ifaceEnv > 1 ? ifaceEnv : std::max(48, std::min(192, n / 4));
+  const float fb = 2.3125f, lb = 21.6875f;
+  int nearBins = 0;
+  for (int b = 0; b < bins - 1; ++b) {
+    const float centre = (b == 0) ? fb : (fb + (lb - fb) * (b - 0.5f) / (bins - 2));
+    if (centre <= cutoffA) nearBins = b + 1;
+  }
+  nearBins = std::max(1, std::min(bins - 1, nearBins));
+
+  int maxQ = 0, maxK = 0;
+  size_t maxStripRows = 0;
+  for (const auto& g : groups) {
+    const int nq = (int)g.qToks.size(), nk = (int)g.kToks.size();
+    maxQ = std::max(maxQ, nq);
+    maxK = std::max(maxK, nk);
+    const int kChunk = std::max(1, std::min(nk, 32768 / std::max(1, nq)));
+    maxStripRows = std::max(maxStripRows, (size_t)2 * nq * kChunk);
+  }
+  int* dProt = scratchNamed<int>("trtoma.pktProt", (size_t)maxQ);
+  int* dLig  = scratchNamed<int>("trtoma.pktLig",  (size_t)maxK);
+  float* dScore = scratchNamed<float>("trtoma.pktScore", (size_t)maxQ);
+  float* pktF32 = scratchNamed<float>("trtoma.pktF32", maxStripRows * t.C);
+  float* pktHalf = scratchNamed<float>("trtoma.pktHalf", maxStripRows * bins);
+  const float symSc = distogramSymScale();
+  std::vector<float> tokScore(n, 0.f), hTmp;
+  for (const auto& g : groups) {
+    const int nq = (int)g.qToks.size(), nk = (int)g.kToks.size();
+    const int kChunk = std::max(1, std::min(nk, 32768 / std::max(1, nq)));
+    CK(cudaMemcpyAsync(dProt, g.qToks.data(), (size_t)nq * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dLig,  g.kToks.data(), (size_t)nk * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemsetAsync(dScore, 0, (size_t)nq * sizeof(float), STREAM));
+    for (int l0 = 0; l0 < nk; l0 += kChunk) {
+      const int lc = std::min(kChunk, nk - l0);
+      trtoma::launchGatherPairStripF32(t.p16, t.pair, dProt, dLig + l0, pktF32, n, nq, lc, t.C, STREAM);
+      distogramHalf(pktF32, pktHalf, (size_t)2 * nq * lc, t.C, bins);
+      trtoma::launchPocketScoreStrip(pktHalf, dScore, nq, lc, bins, nearBins, symSc, STREAM);
+    }
+    hTmp.assign(nq, 0.f);
+    CK(cudaMemcpyAsync(hTmp.data(), dScore, (size_t)nq * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    for (int p = 0; p < nq; ++p) tokScore[g.qToks[p]] = std::max(tokScore[g.qToks[p]], hTmp[p]);
+  }
+  retirePrivateScratch("trtoma.pkt");
+
+  std::vector<float> hScore(nProt, 0.f);
+  for (int i = 0; i < nProt; ++i) hScore[i] = tokScore[protIdx[i]];
+  std::vector<int> order(nProt);
+  for (int i = 0; i < nProt; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return hScore[a] > hScore[b]; });
+
+  std::vector<int> g0, g1;
+  const int mBase = tomaPlanGroups(n, g0, g1, nullptr);
+  std::vector<uint8_t> bestExtra(n, 0), candExtra(n, 0);
+  int coreUsed = 0, promotedTotal = 0, mBest = mBase;
+  float minSelP = 0.f;
+  for (int idx : order) {
+    if (coreUsed >= maxCore || hScore[idx] < minP) break;
+    const int tok = protIdx[idx];
+    candExtra = bestExtra;
+    candExtra[tok] = 1;
+    for (int d = 1; d <= flank; ++d) {
+      if (tok - d >= 0 && !keep1[tok - d] &&
+          (!asym || asym[tok - d] == asym[tok]) &&
+          (!resIdx || resIdx[tok - d] == resIdx[tok] - d)) candExtra[tok - d] = 1;
+      if (tok + d < n && !keep1[tok + d] &&
+          (!asym || asym[tok + d] == asym[tok]) &&
+          (!resIdx || resIdx[tok + d] == resIdx[tok] + d)) candExtra[tok + d] = 1;
+    }
+    const int m0 = tomaPlanGroups(n, g0, g1, &candExtra);
+    if (!tomaEligibleShape(n, m0, t.C, t.Cs, t.p16)) break;
+    bestExtra.swap(candExtra);
+    ++coreUsed;
+    minSelP = hScore[idx];
+    mBest = m0;
+  }
+  for (int i = 0; i < n; ++i) if (bestExtra[i]) ++promotedTotal;
+  if (promotedTotal > 0) t.tomaExtraKeep1 = std::move(bestExtra);
+  if (tomaSay) {
+    const float maxP = order.empty() ? 0.f : hScore[order[0]];
+    fprintf(stderr, "trtoma-iface: n=%d prot=%d nonprot=%d groups=%d nearBins=%d/%d core=%d/%d promoted=%d maxP=%.3f minSelP=%.3f m=%d->%d\n",
+            n, nProt, nLig, (int)groups.size(), nearBins, bins, coreUsed, maxCore, promotedTotal, maxP, minSelP, mBase, mBest);
+  }
+}
+
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
 void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -6072,6 +6289,94 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
   ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   int k = 0;
+  // Alternating-pass 2:1 contiguous same-chain Pairformer coarsening (--toma, default passes 1 & 3):
+  // pools standard consecutive protein residue pairs into M ~ N/2 coarse tokens, keeping ligands/DNA/RNA/modified/
+  // covalently-bonded/masked tokens, chain boundaries, and Pass-0 distogram interface/pocket residues 1:1, then
+  // restores full-resolution pair/single via merged-group diagonal-protected reversible residual unpool.
+  const bool tomaRun = t.tomaCoarse && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
+                       !tight && !shortPair(pairs, t.C) && blocks_ > 0;
+  if (tomaRun) {
+    const int n = t.n;
+    static LF_TLS std::vector<int> grpTok0, grpTok1;
+    const int m = tomaPlanGroups(n, grpTok0, grpTok1, t.tomaExtraKeep1.empty() ? nullptr : &t.tomaExtraKeep1);
+    static const bool tomaSay = getenv("AF3_TRUNK_TOMA_SAY") && atoi(getenv("AF3_TRUNK_TOMA_SAY"));
+    static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
+    if (tomaEligibleShape(n, m, t.C, t.Cs, t.p16)) {
+      if (tomaSay) fprintf(stderr, "trtoma: pass %d n=%d->m=%d blocks=0..%d iface=%d\n",
+                           t.pass - 1, n, m, blocks_, t.tomaExtraKeep1.empty() ? 0 : 1);
+      gout90::FUSE_TIN8 = {};
+      if (tin90::LNH.want) tin90::lnhStandalone();
+      tin90::stLateFlush();
+      singleTrackJoin();
+
+      int* dG0 = scratchNamed<int>("trtoma.g0", (size_t)m);
+      int* dG1 = scratchNamed<int>("trtoma.g1", (size_t)m);
+      CK(cudaMemcpyAsync(dG0, grpTok0.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(dG1, grpTok1.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      const size_t cPairBytes = (size_t)m * m * t.C * (t.p16 ? 2 : 4);
+      float* pairC = reinterpret_cast<float*>(scratchNamed<char>("trtoma.pairC", cPairBytes));
+      float* singleC = scratchNamed<float>("trtoma.singleC", (size_t)m * t.Cs);
+      float* singleC0 = scratchNamed<float>("trtoma.singleC0", (size_t)m * t.Cs);
+      float* pairMaskC = scratchNamed<float>("trtoma.pmaskC", (size_t)m * m);
+      float* seqMaskC = scratchNamed<float>("trtoma.smaskC", (size_t)m);
+
+      trtoma::launchPool(t.p16, t.pair, t.single, t.pairMask, t.seqMask,
+                         pairC, singleC, singleC0, pairMaskC, seqMaskC,
+                         dG0, dG1, n, m, t.C, t.Cs, STREAM);
+      {
+        struct KeyMultGuard {
+          bool pTriKeyReady, pTriKeyFusedReady, pTriKeyPass;
+          KeyMultGuard()
+            : pTriKeyReady(fl90::TRI_KEY_PLAN.ready), pTriKeyFusedReady(fl90::TRI_KEY_PLAN.fusedReady),
+              pTriKeyPass(fl90::TRI_KEY_PASS) {
+            // Never double-merge 4:1 TriangleAttention keys inside 2:1 coarse Pairformer blocks.
+            fl90::TRI_KEY_PLAN.ready = false;
+            fl90::TRI_KEY_PLAN.fusedReady = false;
+            fl90::TRI_KEY_PASS = false;
+            fl90::TRI_KEY_FUSED_IRREG = nullptr;
+            fl90::TRI_KEY_FUSED_NIRREG = 0;
+          }
+          ~KeyMultGuard() {
+            fl90::TRI_KEY_PLAN.ready = pTriKeyReady;
+            fl90::TRI_KEY_PLAN.fusedReady = pTriKeyFusedReady;
+            fl90::TRI_KEY_PASS = pTriKeyPass;
+            fl90::TRI_KEY_FUSED_IRREG = nullptr;
+            fl90::TRI_KEY_FUSED_NIRREG = 0;
+          }
+        } kmGuard;
+        for (; k < blocks_; ++k) {
+          if (k == fl90::PV_BLK_SAFE && !fl90::PV_HACC_OFF && PAIR16) {
+            const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+            fl90::PV_HACC_OFF = true;
+            pairUpdates<T>(pairC, pairMaskC, m, t.C, B, t.swap, t.divide, 4, false);
+            fl90::PV_HACC_OFF = false;
+            scheduleSingleTrack<T>(pairC, singleC, seqMaskC, m, t.C, t.Cs, B, nullptr);
+            continue;
+          }
+          const bool was = fl90::CONF_LAST_BLOCK;
+          fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && m > guardN && !fp8TriHopper() && lfmath::allowApprox2());
+          if (k == fl90::PV_BLK_LOOK && pairformerBlockLookedAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs, k, t.swap, t.divide, false)) {
+            fl90::CONF_LAST_BLOCK = was;
+            continue;
+          }
+          const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
+          const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+          COV_BLOCK = k;
+          pairformerBlockAt<T>(pairC, singleC, pairMaskC, seqMaskC, m, t.C, t.Cs,
+                               "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, nextB);
+          COV_BLOCK = -1;
+          fl90::CONF_LAST_BLOCK = was;
+        }
+        gout90::FUSE_TIN8 = {};
+        if (tin90::LNH.want) tin90::lnhStandalone();
+        tin90::stLateFlush();
+        singleTrackJoin();
+      }
+      trtoma::launchUnpool(t.p16, t.pair, t.single, pairC, singleC, singleC0,
+                           dG0, dG1, n, m, t.C, t.Cs, STREAM);
+    }
+  }
+  if (t.tomaRetire) retirePrivateScratch("trtoma.");
   if constexpr (std::is_same_v<T, half>) {
     // Chai-1 reads the block input five times. Preserve it until singleTrack
     // finishes and accumulate into the other buffer. An even number of blocks

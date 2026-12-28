@@ -35,3 +35,20 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
 void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
 }
+namespace trtoma {
+// Alternating-pass 2:1 contiguous same-chain Pairformer token coarsening (--toma, AF3_TRUNK_TOMA_MASK default 0x0A):
+// pools full-resolution pair/single/masks into coarse buffers (no pairC0 needed: unpoolPairK recomputes the exact
+// 00,01,10,11 mean rounded once through PT from unmodified full-resolution pair), and unpools back via merged-group
+// diagonal-protected reversible residual delta (skips g == h when grpTok1[g] >= 0; updates singleton diagonals cleanly).
+void launchPool(bool pair16, const float* pair, const float* single, const float* pairMask, const float* seqMask,
+                float* pairC, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
+                const int* grpTok0, const int* grpTok1, int n, int m, int C, int Cs, cudaStream_t stream);
+void launchUnpool(bool pair16, float* pair, float* single, const float* pairC,
+                  const float* singleC, const float* singleC0, const int* grpTok0, const int* grpTok1,
+                  int n, int m, int C, int Cs, cudaStream_t stream);
+// Pass-0 distogram strip gather + max P(d < cutoff) per protein residue vs inter-chain / non-protein partners.
+void launchGatherPairStripF32(bool pair16, const float* pair, const int* protIdx, const int* ligIdx,
+                              float* outF32, int n, int nProt, int nLig, int C, cudaStream_t stream);
+void launchPocketScoreStrip(const float* halfLogits, float* protMaxP,
+                            int nProt, int nLig, int bins, int nearBins, float symScale, cudaStream_t stream);
+}
