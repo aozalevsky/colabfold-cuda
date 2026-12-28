@@ -8366,10 +8366,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           }
           esum = warpSum(esum);
           if (lane == 0) {
+            const int qcnt = (qt * 64 + 64 <= n) ? 64 : (n - qt * 64);
             const float den = (float)(vcnt > 0 ? vcnt : 1);
+            const float massDen = (float)(qcnt > 0 ? (qcnt * 64) : 1);
             sMax[kt]  = mxL2;
             sMean[kt] = sumN / den;
-            sLse[kt]  = (vcnt > 0) ? (mxNat + logf(esum / den + 1e-12f)) : -1e30f;
+            sLse[kt]  = (vcnt > 0) ? (mxNat + logf(esum / massDen + 1e-12f)) : -1e30f;
           }
         }
         __syncthreads();
@@ -8425,7 +8427,6 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         float scMax = -1e30f;
         if (lane < tiles) {
           for (int q = qStart; q < qEnd; ++q) scMax = fmaxf(scMax, bScoreG[(h * 32 + q) * 32 + lane]);
-          if (spMode == 5 && (spDiag & 1) && lane >= qStart && lane < qEnd) scMax += 1000.0f;
         }
         int rk = 0;
         for (int j = 0; j < tiles; ++j) {
@@ -8437,13 +8438,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             : ((lane < tiles) && (rk < spK));
         const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
         uint32_t m = __ballot_sync(~0u, keep);
-        if (spMode == 2) {
-          if (spDiag & 1) for (int q = qStart; q < qEnd; ++q) m |= (1u << q);
-          if (spDiag & 4) { if (qStart > 0) m |= (1u << (qStart - 1)); if (qEnd < tiles) m |= (1u << qEnd); }
-        } else if (spDiag & 4) {
-          if (qStart > 0) m |= (1u << (qStart - 1));
-          if (qEnd < tiles) m |= (1u << qEnd);
-        }
+        if (spDiag & 1) for (int q = qStart; q < qEnd; ++q) m |= (1u << q);
+        if (spDiag & 4) { if (qStart > 0) m |= (1u << (qStart - 1)); if (qEnd < tiles) m |= (1u << qEnd); }
         m &= fullM;
         if (__popc(m) < 3) m = (m | 7u) & fullM;
         if (lane == 0) { for (int q = qStart; q < qEnd; ++q) qtMaskG[h * 32 + q] = m; }
@@ -9723,13 +9719,19 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   // 2=quad adaptive b_lse, 3=adaptive b_max, 4=fixed top-K, 5=fixed quad top-K; strictly gated on --approx=2 & coarse passes 0..7).
   static const int spMode = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0;
   static const int spK    = getenv("AF3_FL_SP_K")    ? atoi(getenv("AF3_FL_SP_K"))    : 3;
-  static const float spTau = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.5f;
+  static const float spTau = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f;
   static const int spDiag = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : 7;
   static const int spMinN = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769;
   static LF_TLS uint32_t* s_spBuf = nullptr;
+  constexpr bool spBs8Ok =
+#if !defined(AF3_BS8) || AF3_BS8
+    true;
+#else
+    false;
+#endif
   const int spTiles = (ps.n + BQ - 1) / BQ;
   bool spRun = false;
-  if (spMode >= 1 && spMode <= 5 && GATE_OUT.sparseOk && ps.n >= spMinN && spTiles >= 4 && spTiles <= 32 &&
+  if (spBs8Ok && spMode >= 1 && spMode <= 5 && GATE_OUT.sparseOk && ps.n >= spMinN && spTiles >= 4 && spTiles <= 32 &&
       ps.heads == 4 && ps.rows == ps.n && ps.pv8t && ps.kv8p && ps.out8 && ps.pv8Th > 6.5f && ps.qBias == nullptr) {
     if (!s_spBuf) {
       cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
