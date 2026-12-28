@@ -1,6 +1,7 @@
 #!/bin/bash
 # dev/fastbuild/selftest.sh [--full [build.sh's arguments for af3, e.g. --archs=89]]: what dev/fastbuild/ rests on,
-# checked. Needs nvcc, g++ and LLVM's opt (CFW_OPT) on the PATH and no GPU. Exits 1 if a check fails.
+# checked. Needs nvcc, g++ and LLVM's opt (CFW_OPT) on the PATH and no GPU; for the kernel mode's part, CFW_KLLVM
+# (fastbuild.sh). Exits 1 if a check fails.
 #
 # The fast part (its last line says how long it took; a fixture of two units and two headers in a temp directory,
 # its own cache):
@@ -48,6 +49,26 @@
 #      The fixture's stub.c names its own path, as a large unit's does, so verify also holds the temp directory out
 #      of the object.
 #      CFW_NS=none bash dev/fastbuild/selftest.sh runs all of it as on a machine without namespaces.
+#   2b. CFW_KERNELS=1, when CFW_KLLVM is set (else a line says it was not tested):
+#      what the mode rests on: a.cu as a whole through the front end alone, opt -strip-debug, llvm-dis, llvm-as and
+#      `cicc -libnvvm` with the options cw_backend reads off nvcc's cicc line is the PTX nvcc keeps, byte for byte,
+#      with and without --use_fast_math - the check of a toolkit and of CFW_KLLVM; a cicc line with an unknown word,
+#      or without one of the numeric options, is not taken.
+#      cw_kernels.py: nvcc's PTX read and written back from its parts (the same bytes); the unit kernel by kernel
+#      against nvcc's PTX (the same definitions and module-level declarations; how many are the same bytes is
+#      printed); again, all from the store, the same file; refused: an internal variable written in one kernel and
+#      read in another (put into the IR by hand), a top-level line it does not read, a name that holds a text NVVM
+#      keeps for its numbered labels, a cicc that writes PTX without the kernel, a cicc that is killed; and two
+#      IRs that differ only in which of two like metadata nodes an instruction names have two keys.
+#      Through the tool, in a cache of its own: the first build (every kernel compiled); one kernel edited (that
+#      kernel compiled, the others from the store, the other unit from the object cache); a function edited that
+#      one kernel of each unit calls; a host line above the kernels (the unit's device code from the cache); the
+#      same source from an empty cache (the objects of the builds after one edit at a time); a unit without device
+#      code; the same cache without CFW_KERNELS (nothing found, and the plain build's objects) and with it again
+#      (all found); with CFW_MODE=verify, with a CFW_KLLVM without the tools and with another LLVM release's
+#      (exit 2); a TMPDIR with a space in it; an llvm-as that fails,
+#      and a front end stopped at its time limit (the units compiled as a whole, and those objects the plain
+#      build's).
 # --full (in THIS checkout, whose sources it edits and restores; the cache is CFW_CACHE or the default; a quarter of
 # an hour, with SELFTEST_PARHOST=1 eleven minutes more, with SELFTEST_DEFINE six):
 #   3. the tree as it is, and again with nothing changed (every unit from the object cache); with
@@ -61,6 +82,10 @@
 #      nvcc call's - as many compared as the first build compiled, 0 mismatched, exit 0.
 #   6. SELFTEST_PARHOST=1: a kernel added to af3/src/af3.cu with CFW_PARHOST=1 (host compile beside the device
 #      compile), and verify again.
+#   7. SELFTEST_KERNELS=1 (needs CFW_KLLVM): the tree with CFW_KERNELS=1 CFW_PARHOST=1 - a first build of that mode,
+#      whose cache entries are its own -, a kernel added to af3/src/af3.cu, and a host function after it (the device
+#      code from the cache): the times, how many kernels were compiled and how many came from the store, and any unit
+#      the mode did not take, with the reason.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; top="$(cd "$here/../.." && pwd)"
 command -v nvcc > /dev/null || { echo "selftest: nvcc is not on the PATH" >&2; exit 2; }
@@ -401,6 +426,130 @@ nons; check "  a host line above the kernel: compiled [$(units MISS)], device HI
 CFW_MODE=verify nons; check "  verify: $(n VERIFY-OK) objects equal the plain nvcc call's with the PID digits blanked ($(grep -c '^VERIFY-OK .*PID digits blanked' "$log") compared so), $(n VERIFY-MISMATCH) mismatched" [ "$(n VERIFY-OK)" = 2 -a "$(n VERIFY-MISMATCH)" = 0 -a "$(grep -c '^VERIFY-OK .*PID digits blanked' "$log")" = 2 ]
 [ $bad = 0 ] || { echo "--- the tool's log of the last step:"; cat "$log"; tail -n 5 "$D/fb.out"; }
 
+# ---------------------------------------------------------------- 2b. the kernel mode
+if [ -z "${CFW_KLLVM:-}" ]; then
+  echo "2b. CFW_KERNELS=1: NOT TESTED (CFW_KLLVM is not set: the directory with opt, llvm-dis and llvm-as of cicc's own LLVM release)"
+else
+  echo "2b. CFW_KERNELS=1: device code kernel by kernel, with $CFW_KLLVM ($("$CFW_KLLVM/llvm-as" --version 2> /dev/null | grep -o -m 1 'LLVM version [0-9.]*'))"
+  kpy="$here/cw_kernels.py"; KC=""; KFE=""; KBE=""
+  nvenv() { local l; while IFS= read -r l; do l=${l#'#$ '}; [[ $l =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] && export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; done < <(grep -E '^#\$ [A-Za-z_][A-Za-z0-9_]*=' "$1"); }
+  # --- what the mode rests on: a.cu through the front end alone, opt -strip-debug, llvm-dis, llvm-as and cicc's back
+  # end with the options cw_backend reads off nvcc's cicc line is the PTX that nvcc keeps, byte for byte
+  whole() { # directory under $D, nvcc's options
+    local w=$D/$1 x; shift; rm -rf "$w"; mkdir -p "$w/keep" "$w/fe/keep" || return 1
+    ( cd "$w" && nvcc -O1 -std=c++17 -arch=sm_$A "$@" -c ../a.cu -o keep.o -v --keep --keep-dir keep > v.txt 2>&1 ) || return 1
+    KC=$(grep -E "$CICC" "$w/v.txt" | head -n 1 | sed 's/^#\$ //'); x=$(cw_backend "$KC") || return 1
+    KFE=$(sed -n 1p <<< "$x"); KBE=$(sed -n 2p <<< "$x"); cp "$w"/keep/*.cpp1.ii "$w"/keep/*.module_id "$w/fe/keep/" 2> /dev/null
+    ( cd "$w/fe" && nvenv ../v.txt && eval "$(CFW_FE_OPTS="$CFW_FE_OPTS${KFE:+ $KFE}" cw_frontend "$KC" fe.bc)" > fe.out 2>&1
+      "$CFW_KLLVM/opt" -strip-debug fe.bc -o fe.s.bc && "$CFW_KLLVM/llvm-dis" fe.s.bc -o fe.s.ll && "$CFW_KLLVM/llvm-as" fe.s.ll -o fe.r.bc &&
+      "$CICC_PATH/cicc" -libnvvm $KBE fe.r.bc -o whole.ptx ) > "$w/whole.out" 2>&1 && cmp -s "$w/fe/whole.ptx" "$w/keep/a.ptx"
+  }
+  check "a.cu as a whole through the mode's tools is the PTX nvcc keeps" whole kw0; echo "        (front end [$KFE], back end [$KBE])"
+  check "  and with --use_fast_math" whole kw1 --use_fast_math; echo "        (front end [$KFE], back end [$KBE])"
+  check "  a cicc line with a word that is not known is not taken (\"$(cw_backend "$KC --some-new-option" | head -n 1)\")" eval '! cw_backend "$KC --some-new-option" > /dev/null'
+  check "  a cicc line without -fmad is not taken" eval '! cw_backend "${KC/ -fmad=[01]/}" > /dev/null'
+  check "  a cicc line for compute_100 is not taken (\"$(cw_backend "$(sed -E 's/ -arch compute_[0-9a-z]+/ -arch compute_100/' <<< "$KC")" | head -n 1)\")" eval '! cw_backend "$(sed -E "s/ -arch compute_[0-9a-z]+/ -arch compute_100/" <<< "$KC")" > /dev/null'
+  # (the unit's device key in this mode: the bitcode cw_irkey.sh keeps is written without use-list records, which
+  #  LLVM 7.0.1's opt does not write the same way twice)
+  x=$(for i in 1 2 3 4 5 6; do bash "$here/cw_irkey.sh" "$D/kw1/fe/fe.bc" "$CFW_KLLVM/opt" "$D/kw1/fe/keep.bc" || echo "none $i"; done | sort | uniq -c | wc -l)
+  check "  cw_irkey.sh with CFW_KLLVM's opt on that bitcode, six times: $x hash, and the bitcode it keeps is the text the kernels are cut from" eval '[ "$x" = 1 ] && cmp -s <("$CFW_KLLVM/llvm-dis" "$D/kw1/fe/keep.bc" -o - | tail -n +2) <(tail -n +2 "$D/kw1/fe/fe.s.ll")'
+  # --- cw_kernels.py on that unit: the PTX reader, kernel by kernel against the whole, and what it refuses
+  w=$D/kw1; kb() { ( nvenv "$w/v.txt"; python3 "$kpy" build "$1" "$2" --store "$w/store" --work "$w/work" --cicc "${KCICC:-$CICC_PATH/cicc}" --llvm-as "$CFW_KLLVM/llvm-as" --opts "$KBE" --keybase selftest "${@:3}" ) > "$w/kb.out" 2>&1; }
+  check "cw_kernels.py check: nvcc's PTX read and written back from its parts, the same bytes" python3 "$kpy" check "$w/keep/a.ptx"
+  kb "$w/fe/fe.s.ll" "$w/K.ptx"; krc=$?; check "cw_kernels.py build: exit $krc; $(grep -o -m 1 'kernels=[0-9]* from_store=[0-9]* compiled=[0-9]*' "$w/kb.out")" [ $krc = 0 ]
+  cmpout=$(python3 "$kpy" compare "$w/keep/a.ptx" "$w/K.ptx"); crc=$?; check "  against nvcc's PTX: ${cmpout#compare: }" [ $crc = 0 ]
+  kb "$w/fe/fe.s.ll" "$w/K2.ptx"; check "  again: all from the store ($(grep -o -m 1 'kernels=[0-9]* from_store=[0-9]* compiled=[0-9]*' "$w/kb.out")), the same bytes" eval 'cmp -s "$w/K.ptx" "$w/K2.ptx" && grep -q "compiled=0 " "$w/kb.out"'
+  # (a variable that one kernel writes and another reads, which the front end's IR of CUDA source does not hold: put there by hand)
+  guard() { python3 -I - "$w/fe/fe.s.ll" "$1" "$2" <<'PY'
+import sys, re
+s = open(sys.argv[1]).read(); how = sys.argv[3]
+k = re.findall(r'@("[^"]+"|[\w.$]+), !"kernel"', s)
+def put(text, name, line):
+    a = text.index('\ndefine ', text.index('\ndefine ') if False else 0)
+    m = re.search(r'\ndefine [^\n]*@' + re.escape(name) + r'\(', text); b = text.index('\n  ret void', m.start())
+    return text[:b] + '\n  ' + line + text[b:]
+if how == 'asm': s = s.replace('\ntarget triple', '\nmodule asm "nop"\ntarget triple', 1)
+elif how == 'depot': s = s.replace('\ndefine ', '\n@cfw__local_depot3 = internal constant i32 7, align 4\n\ndefine ', 1)
+elif how in ('scope1', 'scope2'):
+    # two scopes of the same content: a load in the first, and a store that does not alias the first (scope1) or the second (scope2)
+    m = re.search(r'\ndefine [^\n]*@' + re.escape(k[0]) + r'\(', s); e = s.index('\n}\n', m.start()); f = s[m.start():e]
+    ld = re.search(r'\n  %[^\n]* = load [^\n]*', f); st = re.search(r'\n  store [^\n]*', f)
+    if not ld or not st: sys.exit(4)
+    a, b = sorted((ld, st), key=lambda x: x.start(), reverse=True)
+    for x in (a, b): f = f[:x.end()] + (', !alias.scope !9001' if x is ld else ', !noalias !' + ('9001' if how == 'scope1' else '9002')) + f[x.end():]
+    s = s[:m.start()] + f + s[e:] + '!9000 = distinct !{!9000, !"cfw domain"}\n!9003 = distinct !{!9003, !9000, !"cfw scope"}\n!9004 = distinct !{!9004, !9000, !"cfw scope"}\n!9001 = !{!9003}\n!9002 = !{!9004}\n'
+else:
+    s = s.replace('\ndefine ', '\n@cfwGuardVar = internal global i32 0, align 4\n\ndefine ', 1)
+    s = put(s, k[0], 'store i32 1, i32* @cfwGuardVar, align 4')
+    s = put(s, k[0] if how == 'same' else k[1], '%cfwGuardLoad = load i32, i32* @cfwGuardVar, align 4')
+open(sys.argv[2], 'w').write(s)
+PY
+  }
+  refused() { [ $krc = 3 ] && grep -q "^refused: .*$1" "$w/kb.out" && [ ! -e "$2" ]; }
+  guard "$w/g1.ll" two; kb "$w/g1.ll" "$w/G1.ptx"; krc=$?; check "an internal variable written in one kernel and read in another: exit $krc (\"$(grep -m 1 '^refused' "$w/kb.out" | cut -c1-90)...\"), no PTX" refused cfwGuardVar "$w/G1.ptx"
+  guard "$w/g2.ll" same; kb "$w/g2.ll" "$w/G2.ptx"; krc=$?; check "  written and read in one kernel: exit $krc, compiled" [ $krc = 0 -a -s "$w/G2.ptx" ]
+  guard "$w/g3.ll" asm; kb "$w/g3.ll" "$w/G3.ptx"; krc=$?; check "a top-level line of the IR that is not read (module asm): exit $krc (\"$(grep -m 1 '^refused' "$w/kb.out" | cut -c1-70)...\"), no PTX" refused "top-level line" "$w/G3.ptx"
+  guard "$w/g4.ll" depot; kb "$w/g4.ll" "$w/G4.ptx"; krc=$?; check "a name with a text NVVM keeps for the labels it numbers (__local_depot): exit $krc (\"$(grep -m 1 '^refused' "$w/kb.out" | cut -c1-70)...\"), no PTX" refused "__local_depot" "$w/G4.ptx"
+  # (the key: two distinct metadata nodes of the same content are two - what a store may alias hangs on which is named)
+  guard "$w/g5.ll" scope1 && guard "$w/g6.ll" scope2; kb "$w/g5.ll" "$w/G5.ptx" --store "$w/store-s" --keys "$w/g5.keys"; krc=$?; kb "$w/g6.ll" "$w/G6.ptx" --store "$w/store-s" --keys "$w/g6.keys"
+  check "two IRs that differ in WHICH of two like metadata nodes a store names: exit $krc and $?, $(diff "$w/g5.keys" "$w/g6.keys" 2> /dev/null | grep -c '^>') key differs, $(grep -o -m 1 'compiled=[0-9]*' "$w/kb.out") for the second" eval '[ $krc = 0 ] && [ "$(diff "$w/g5.keys" "$w/g6.keys" | grep -c "^>")" = 1 ] && grep -q "compiled=1 " "$w/kb.out"'
+  # (a part must hold the kernel it was compiled for, and a compiler that is killed ends the unit, not the build)
+  mkdir -p "$D/kcut" "$D/kdie"
+  printf '#!/bin/bash\n"$CICC_PATH/cicc" "$@" || exit $?\no="${@: -1}"; n=$(grep -n -m 1 "^\\.address_size" "$o" | cut -d: -f1); head -n "$((n + 1))" "$o" > "$o.t" && mv "$o.t" "$o"\n' > "$D/kcut/cicc"; printf '#!/bin/bash\nkill -9 $$\n' > "$D/kdie/cicc"; chmod +x "$D/kcut/cicc" "$D/kdie/cicc"
+  KCICC="$D/kcut/cicc" kb "$w/fe/fe.s.ll" "$w/G7.ptx" --store "$w/store-cut"; krc=$?; check "a cicc that exits 0 with PTX that lacks the kernel: exit $krc (\"$(grep -m 1 '^refused' "$w/kb.out" | cut -c1-90)...\"), no PTX, nothing stored" eval 'refused "does not define it" "$w/G7.ptx" && [ -z "$(find "$w/store-cut" -type f 2> /dev/null)" ]'
+  KCICC="$D/kdie/cicc" kb "$w/fe/fe.s.ll" "$w/G8.ptx" --store "$w/store-die"; krc=$?; check "a cicc that is killed: exit $krc (\"$(grep -m 1 '^refused' "$w/kb.out" | cut -c1-70)...\"), no PTX" refused "cicc: " "$w/G8.ptx"
+  # --- through the tool: a cache of its own
+  echo "--use_fast_math" > "$D/flags"; echo "$archs" > "$D/arch"; cache=$D/cache-kern
+  kfb() { CFW_KERNELS=1 fb; }
+  kl() { sed -n "s/^DEV-MISS $1 .* BY KERNEL: //p" "$log" | grep -o 'kernels=[0-9]* from_store=[0-9]* compiled=[0-9]*' | sed 's/kernels=//; s/ from_store=/ kernels, from the store /; s/ compiled=/, compiled /'; }
+  kn() { sed -n "s/^DEV-MISS $1 .* BY KERNEL:.* $2=\([0-9]*\) .*/\1/p" "$log"; }
+  koff() { n 'KERNELS-OFF|KERNELS-REFUSED'; }
+  kfb; check "first build: compiled [$(units MISS)]; a.cu: $(kl a.cu); b.cu: $(kl b.cu); not kernel by kernel: $(koff) units" [ "$(n MISS)" = 2 -a "$(kn a.cu from_store)" = 0 -a "$(kn b.cu from_store)" = 0 -a "0$(kn a.cu compiled)" -ge 3 -a "$(koff)" = 0 ]
+  grep -q 'KERNEL MODE' "$D/fb.out" && ok "  and the build says so: \"$(grep -o -m 1 'KERNEL MODE[^:]*: [^.]*' "$D/fb.out" | cut -c1-80)...\"" || no "  the build does not say that it is a kernel-mode build"
+  ka=$(kn a.cu kernels); kbn=$(kn b.cu kernels)
+  kfb; check "nothing changed: from the object cache [$(units HIT)]" [ "$(n HIT)" = 2 -a "$(n MISS)" = 0 ]
+  sed -i 's/^  if (i < n) a\[i\] = \(.*\);$/  if (i < n) a[i] = (\1) + 9.0f;/' "$D/only_a.cuh"; grep -q '9\.0f' "$D/only_a.cuh" || no "the fixture's only_a.cuh is not what this edits"
+  kfb; check "one kernel edited (only_a.cuh): compiled [$(units MISS)], a.cu: $(kl a.cu); b.cu from the object cache [$(units HIT)]" [ "$(units MISS)" = a.cu -a "$(kn a.cu compiled)" = 1 -a "$(kn a.cu from_store)" = $((ka - 1)) -a "$(units HIT)" = b.cu ]
+  sed -i 's/s = i \* 5;/s = i * 7;/' "$D/common.cuh"
+  kfb; check "a function edited that one kernel of each unit calls (pickL): a.cu: $(kl a.cu); b.cu: $(kl b.cu)" [ "$(n MISS)" = 2 -a "$(kn a.cu compiled)" = 1 -a "$(kn a.cu from_store)" = $((ka - 1)) -a "$(kn b.cu compiled)" = 1 -a "$(kn b.cu from_store)" = $((kbn - 1)) ]
+  sed -i 's|^template <int S> __global__|inline int selftestHostK(int x) { return x + 4; }\n&|' "$D/common.cuh"
+  kfb; check "a host line above the kernels: compiled [$(units MISS)], device code of the unit from the cache [$(units DEV-HIT)]" [ "$(n MISS)" = 2 -a "$(n DEV-HIT)" = 2 ]
+  # (what was built before does not show: the same source from an empty cache is the same objects)
+  o1=$(objs); rm -rf "$cache"
+  kfb; check "from an empty cache: the objects of the builds after one edit at a time ($o1), a.cu: $(kl a.cu)" [ "$(objs)" = "$o1" -a "$(n MISS)" = 2 -a "$(kn a.cu from_store)" = 0 ]
+  asplain && echo "        (this fixture's kernel-mode objects are the plain build's bytes; a large unit's are not)" || echo "        (this fixture's kernel-mode objects are not the plain build's bytes)"
+  kfb > /dev/null
+  # (a unit without a kernel: its module as it is)
+  cp -p "$D/b.cu" "$D/b.cu.keep"; echo 'int selftestHostOnly(int x) { return x + 1; }' > "$D/b.cu"
+  kfb; check "a unit without device code: compiled [$(units MISS)], \"$(sed -n 's/^DEV-MISS b.cu .* BY KERNEL: //p' "$log" | grep -o '(no kernel[^)]*)')\", not kernel by kernel: $(koff) units" [ "$(units MISS)" = b.cu -a "$(kn b.cu kernels)" = 0 -a "$(koff)" = 0 ]
+  cp -p "$D/b.cu.keep" "$D/b.cu"
+  # (the two caches do not meet: a build without the mode finds nothing of it, and is the plain build)
+  fb; check "the same cache without CFW_KERNELS: compiled [$(units MISS)], from the object cache [$(units HIT)], device code from the cache [$(units DEV-HIT)]" [ "$(n MISS)" = 2 -a "$(n HIT)" = 0 -a "$(n DEV-HIT)" = 0 ]
+  check "  and its objects are the plain build's" asplain
+  kfb; check "  and with it again: from the object cache [$(units HIT)]" [ "$(n HIT)" = 2 ]
+  # (what the mode does not go with)
+  CFW_KERNELS=1 CFW_MODE=verify fb; vrc=$?; check "CFW_KERNELS=1 with CFW_MODE=verify: exit $vrc (\"$(grep -o -m 1 'verify compares objects with a plain nvcc compile' "$D/fb.out")...\")" [ $vrc = 2 ]
+  CFW_KERNELS=1 CFW_KJOBS=abc fb; vrc=$?; check "CFW_KERNELS=1 with CFW_KJOBS=abc: exit $vrc (\"$(grep -o -m 1 'CFW_KJOBS=abc: a number' "$D/fb.out")...\")" [ $vrc = 2 ]
+  kll=$CFW_KLLVM; CFW_KLLVM=$D/nowhere kfb; vrc=$?; CFW_KLLVM=$kll; check "CFW_KERNELS=1 with a CFW_KLLVM that holds no tools: exit $vrc (\"$(grep -o -m 1 'CFW_KERNELS=1 needs CFW_KLLVM' "$D/fb.out")...\"), nothing built" [ $vrc = 2 ]
+  # (the tools of another LLVM release: the probe stops the build before it is a plain one, unit by unit)
+  x=$(dirname "$optbin")
+  if [ -x "$x/llvm-as" ] && [ -x "$x/llvm-dis" ] && [ "$("$x/llvm-as" --version | grep -o -m 1 'LLVM version [0-9.]*')" != "$("$kll/llvm-as" --version | grep -o -m 1 'LLVM version [0-9.]*')" ]; then
+    CFW_KLLVM=$x kfb; vrc=$?; check "CFW_KLLVM with the tools of $("$x/llvm-as" --version | grep -o -m 1 'LLVM version [0-9.]*'): exit $vrc (\"$(grep -o -m 1 'does not take the bitcode' "$D/fb.out")...\"), nothing built" [ $vrc = 2 ]
+  else echo "        (no llvm-as of another release beside $optbin: the probe of CFW_KLLVM against cicc is not tested with a wrong one)"; fi
+  # (a space in TMPDIR: the mode's own files are named with it)
+  mkdir -p "$D/sp ace"; echo "not the build's" > "$D/sp"; cache=$D/cache-kern-sp; TMPDIR="$D/sp ace" kfb; frc=$?; cache=$D/cache-kern
+  check "a TMPDIR with a space in it: exit $frc, by kernel [$(units 'DEV-MISS .* BY KERNEL:')], not taken [$(units 'KERNELS-OFF|KERNELS-REFUSED')], the file beside it untouched" eval '[ $frc = 0 ] && [ "$(n "DEV-MISS .* BY KERNEL:")" = 2 ] && [ "$(cat "$D/sp")" = "not the build'"'"'s" ]'
+  # (a unit it refuses is compiled as a whole: played by an llvm-as that fails on everything but the build's probe)
+  mkdir -p "$D/kbad" && for t in opt llvm-dis; do ln -sf "$kll/$t" "$D/kbad/$t"; done; printf '#!/bin/sh\n[ "$1" = --version ] || [ "$1" = p.ll ] && exec "%s" "$@"\necho "llvm-as: selftest failure" >&2; exit 1\n' "$kll/llvm-as" > "$D/kbad/llvm-as"; chmod +x "$D/kbad/llvm-as"
+  CFW_KLLVM=$D/kbad kfb; frc=$?; check "an llvm-as that fails: exit $frc, compiled as a whole [$(units KERNELS-REFUSED)] (\"$(grep -m 1 '^KERNELS-REFUSED' "$log" | cut -c1-110)...\") and stored [$(units MISS)]" [ $frc = 0 -a "$(n KERNELS-REFUSED)" = 2 -a "$(n MISS)" = 2 ]
+  check "  and those objects are the plain build's" asplain
+  # (and so is a unit whose front end does not come through: played by a time limit of nothing, in a cache of its own)
+  cache=$D/cache-kern-t; CFW_FE_TIMEOUT=0 kfb; frc=$?; check "a front end stopped at its time limit (CFW_FE_TIMEOUT=0): exit $frc, compiled as a whole [$(units KERNELS-OFF)] (\"$(grep -m 1 '^KERNELS-OFF' "$log" | cut -c1-110)...\") and stored [$(units MISS)]" [ $frc = 0 -a "$(n KERNELS-OFF)" = 2 -a "$(n MISS)" = 2 ]
+  check "  and those objects are the plain build's" asplain
+  [ $bad = 0 ] || { echo "--- the tool's log of the last step:"; cat "$log"; tail -n 5 "$D/fb.out"; }
+  cache=$D/cache
+fi
+
 # ---------------------------------------------------------------- --full: the real tree
 if [ "${1:-}" = --full ]; then
   shift
@@ -439,6 +588,21 @@ if [ "${1:-}" = --full ]; then
     CFW_PARHOST=1 full "$@"; check "$fs s; compiled [$(units MISS)], device miss [$(units DEV-MISS)], host compile beside the device compile for $(grep -c '^STAGED af3.cu .*beside the device compile' "$log")" [ $frc = 0 -a "$(units MISS)" = af3.cu -a "$(grep -c '^STAGED af3.cu .*beside the device compile' "$log")" = 1 ]
     grep -E '^(DEV-MISS|STAGED|PARHOST-FALLBACK) af3.cu' "$log" | sed -E 's/ key=[0-9a-f]+//; s/^/        /'
     fverify "$@"
+  fi
+  if [ "${SELFTEST_KERNELS:-0}" = 1 ]; then
+    echo "7. CFW_KERNELS=1 CFW_PARHOST=1: the tree as it was, then a kernel added at the end of af3/src/af3.cu"
+    restore
+    kfull() { CFW_KERNELS=1 CFW_PARHOST=1 full "$@"; }
+    kt() { grep -m 1 '^fastbuild: kernel mode:' "$D/full.out" | sed 's/^fastbuild: kernel mode: //'; }
+    kfull "$@"; check "the tree: exit $frc in $fs s; from the object cache $(n HIT), compiled $(n MISS); $(kt)" [ $frc = 0 -a "$(( $(n HIT) + $(n MISS) ))" = "$units0" ]
+    grep -E '^(KERNELS-OFF|KERNELS-REFUSED) ' "$log" | cut -c1-220 | sed 's/^/        /'
+    grep -E '^(DEV-MISS|STAGED) af3.cu' "$log" | sed -E 's/ key=[0-9a-f]+//; s/^/        /'
+    printf '\n__global__ void lfFastbuildSelftestK3(float* p) { p[0] += 3.0f; }\n' >> "$top/af3/src/af3.cu"
+    kfull "$@"; check "a kernel added: $fs s; compiled [$(units MISS)]; $(kt)" [ $frc = 0 -a "$(units MISS)" = af3.cu ]
+    grep -E '^(DEV-MISS|STAGED|KERNELS-OFF|KERNELS-REFUSED|PARHOST-RESTART) af3.cu' "$log" | sed -E 's/ key=[0-9a-f]+//; s/^/        /'
+    echo 'int lfFastbuildSelftestHost3(int x) { return x + 3; }' >> "$top/af3/src/af3.cu"
+    kfull "$@"; check "and a host function after it: $fs s; compiled [$(units MISS)], device code from the cache for [$(units DEV-HIT)]" [ $frc = 0 -a "$(units MISS)" = af3.cu -a "$(units DEV-HIT)" = af3.cu ]
+    grep -E '^(DEV-HIT|DEV-MISS|STAGED) af3.cu' "$log" | sed -E 's/ key=[0-9a-f]+//; s/^/        /'
   fi
   restore; restore() { :; }
   full "$@"; check "sources restored and cf-af3 built from them again: $fs s, compiled [$(units MISS)]" [ $frc = 0 ]

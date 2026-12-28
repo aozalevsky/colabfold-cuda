@@ -16,6 +16,8 @@
 #     side is compiled. The device code is recognised by the IR that cicc's front end makes of it, read with
 #     LLVM's opt (below, Limits). Without an opt the rest works as it does: there is then no device cache.
 #   CFW_PARHOST=1 (opt-in): when the device code did change, the host compile runs beside cicc + ptxas, not after.
+#   And it starts straight after cudafe++, on the stub.c of the unit's last compile, when there is one: kept if the
+#   stub.c of this compile is then the same bytes (an edit that adds, drops or re-types no kernel), started again if not.
 # Only the one shape of compile that this tool knows is cached (cw.sh's header says which). Every other compile is
 # the plain nvcc call, not stored, with a PASS line in the log that says why.
 # Measured on cf-af3 (76 units) with --archs=89, CUDA 12.8.1, g++ 13.3.1, LLVM 22.1.8, on 24 CPUs (EPYC 7543P). A
@@ -25,12 +27,71 @@
 #     nothing changed                            4 s    every unit from the object cache (two preprocess runs each)
 #     a header only fp8pair.cu includes         10 s    that unit compiled, 75 copied
 #     a host function added to af3.cu          129 s    af3.cu 124 s: cudafe++ 9 s, front end and key 27 s, host compile 86 s
+#                                                     (107 s with CFW_PARHOST=1: the host compile does not wait for the key)
 #     --define of a switch at its default      167 s    all 76 compiled again, af3.cu in 129 s with its device code from
 #                                                     the cache; the rest is build.sh's g++ (Limits)
 #     a device-code patch, CFW_PARHOST=1       284 s    cicc 226 s, ptxas 32 s, cc1plus beside them
 #   (build.sh run again with nothing changed and its stamp in place compiles nothing, with or without this tool.)
 #   After the host function and after the device patch, verify: 76 of 76 objects are the plain nvcc call's.
 #   nvcc --split-compile=8|16 is NOT a way: it made cicc four times slower here (909 s) and changed 113 of 1998 kernels.
+#
+# The kernel mode (CFW_KERNELS=1, opt-in; cw_kernels.py): for the build after a DEVICE edit, when the binary need not
+# be the plain build's bytes. Whatever is cached above, an edit of one kernel of af3.cu costs cicc's 226 s, because
+# cicc compiles the unit's 2,115 kernels as one module on one thread. In this mode cicc's back end is run on each
+# kernel as a module of its own (`cicc -libnvvm` on that kernel's part of the front end's IR), as many at a time as
+# there are CPUs - for all the units of the build together -, and each kernel's PTX is kept under a key of its own;
+# the unit's PTX is put together from them and ptxas runs as always. After an edit only the kernels whose own code
+# changed are compiled.
+#   The same machine, tree and 24 CPUs, CFW_KERNELS=1 CFW_PARHOST=1 (the plain build 367 s; the exact mode above
+#   with CFW_PARHOST=1: 301 s the first build, 295 s that constant):
+#     first build, empty cache                 152 s    af3.cu 146 s: its 2,115 kernels in 19 s (434 s summed), ptxas
+#                                                       33 s, cc1plus 93 s beside them
+#     nothing changed                            4 s
+#     a constant in one kernel template        111 s    2 kernels compiled, 2,113 from the store: cudafe++ 9 s, front end
+#                                                       and opt 27 s, IR text and kernels 9 s, ptxas 33 s; cc1plus 87 s beside
+#     a host function added to af3.cu          107 s    the unit's device code from the cache, as without the mode
+#     a kernel added to af3.cu                 139 s    new launch code, so the host compile waits for the front end
+#     on 8 CPUs: the first build 151 s, that constant 115 s
+#   The Hopper target (-gencode arch=compute_90a,code=sm_90a, as build.sh gives on an H100), the tree at dc783849,
+#   16 CPUs, build only: the first build 463 s for the plain build's 762 s; an edit of the 8-bit 4x4 attention
+#   template (flash90_4x4_8_tu.cu, 394 kernels, every one compiled again) 140 s for 635 s - its kernels in 56 s
+#   for cicc's 577 s, the front end 16 s and ptxas 51 s as before; a host function in that unit 23 s.
+#   What an edit costs depends on how many kernels it reaches: a kernel's key holds its own code and the order of
+#   what it uses in the unit's IR (cw_kernels.py), not the other kernels.
+#   What it is NOT: the plain build. NVVM optimises across the functions of a module, so a kernel compiled alone can
+#   come out with other code than beside the unit's other kernels. Each part is cicc's own compile of the same source
+#   with the same options, and the definitions and declarations stand in the plain compile's order; how many kernels
+#   differ depends on the target. cf-af3 at 5659015d, every unit both ways, the PTX definition by definition:
+#     sm_89    53 of 5,585 other code (39 in af3.cu, 14 in two small units: kernels that share helper functions and
+#              an `extern __shared__` array); 73 of the 76 units' PTX files are the plain compile's byte for byte
+#     sm_90a   1,041 of 5,586 (flash90_long 312 of 440, flash90_4x4_8_tu 244 of 394, ...; af3.cu 76); 56 of 76 files
+#   So the mode has a key base of its own - nothing it stores is found by a build without it, nor the other way
+#   round -, there is no verify for it (CFW_MODE=verify with it is an error), and the build says in its output
+#   which kind it is. What the difference does to results was measured once, at sm_89: on an L40 the kernel-mode
+#   binary of 5659015d wrote the output files of the exact build, byte for byte, for seven models in four precision
+#   modes at 400 tokens (28 of 28) and for three models at 1,000 tokens, in the same time. No sm_90a binary of this
+#   mode has been run. It is for the edit-and-test loop: time and publish from a build without CFW_KERNELS, and on
+#   another card or commit hold a kernel-mode binary to the exact one first.
+#   A kernel's PTX is a function of its own code - the key is made of all the IR it is compiled from - and the
+#   unit's PTX of its kernels', whatever was built before. One exception, and the log shows it: a unit that was
+#   compiled as a whole because a tool failed or the front end ran out of time (below) is cached as that compile.
+#   It needs CFW_KLLVM: the directory with opt, llvm-dis and llvm-as of the LLVM release that cicc's bitcode is -
+#   7.0.1 for every target below compute_100, in CUDA 12.8 and 13.0 alike
+#   (https://releases.llvm.org/7.0.1/clang+llvm-7.0.1-x86_64-linux-gnu-ubuntu-16.04.tar.xz, its bin/opt,
+#   bin/llvm-dis and bin/llvm-as: 63 MB, and they need the C and C++ runtime only). No newer llvm-as writes bitcode
+#   that this cicc reads: the build probes the pair before it starts and stops (exit 2) when cicc does not take
+#   what llvm-as writes, and selftest.sh holds a unit sent whole through these tools and cicc's back end to the PTX
+#   nvcc makes. Without CFW_KLLVM, CFW_KERNELS=1 is an error, not a slower build. compute_100 and up is LLVM 20
+#   bitcode, which cw_kernels.py does not read: such a unit is compiled as a whole (KERNELS-OFF).
+#   A unit is compiled as a whole after all - the exact way, and said in the log - when cw_kernels.py refuses it
+#   (KERNELS-REFUSED: its header lists what, e.g. a function's static variable that two kernels reach, assert in
+#   two kernels, a tool that failed) or when the mode does not take it (KERNELS-OFF: a word on the cicc line that
+#   cw_backend (cw_frontend.sh) does not know - debug or line information, another toolkit's new option -, or no
+#   IR from the front end within CFW_FE_TIMEOUT). None of cf-af3's 76 units is, at sm_89 or sm_90a.
+#   With CFW_PARHOST=1 the host compile is then the longest part, and it does not wait for the front end's stub.c:
+#   cw_stages.sh starts it at once on the stub.c of the unit's last compile and keeps it only when the front end
+#   then writes the same bytes (PARHOST-RESTART when not). That is so in both modes: in the exact mode a host
+#   function added to af3.cu is 107 s with it.
 #
 # The PID in the object, and the PID namespace. nvcc writes its PID into the names of its temp files, and one of
 # them (tmpxft_<pid, 8 hex digits>_00000000-6_<unit>.cudafe1.cpp) becomes a FILE symbol in the object. So two plain
@@ -80,7 +141,10 @@
 # Environment: CFW_CACHE (default ${XDG_CACHE_HOME:-~/.cache}/localfold-fastbuild; never trimmed here, and safe to
 # delete when no build is running - a first cf-af3 build put 95 MB there), CFW_LOG, CFW_PARHOST=1, CFW_NS, CFW_OPT
 # (LLVM's opt; default the opt on the PATH), CFW_FE_TIMEOUT (seconds, default 120: the front end alone and opt are
-# stopped then, and whenever cicc + ptxas finish first), CFW_FE_OPTS (cw_frontend.sh).
+# stopped then, and whenever cicc + ptxas finish first; default 1800 in the kernel mode, where nothing is raced and
+# the unit is then compiled as a whole), CFW_FE_OPTS (cw_frontend.sh), CFW_KERNELS=1 with CFW_KLLVM
+# (the kernel mode, above; CFW_KJOBS: how many kernels are compiled at a time, in one unit and in all units of the
+# build together; default every CPU this may use).
 #
 # Requirements: zstd, python3, sha256sum and ps (procps) - and a python3 that runs (python3 -I -S -c pass) where env
 # has no --default-signal (coreutils before 8.31) -, and an nvcc that stands in its toolkit, as its own dry run
@@ -124,8 +188,9 @@
 #   - A device miss can be right where it surprises: a non-inline function or variable defined BEFORE the unit's
 #     first one (a host function as the first line of af3.cu) changes nvcc's module id, and with it the names of
 #     the unit's internal device symbols: 18127 lines of af3.cu's device code. Added at the end, it is a hit.
-#   - `cicc -lgenfe --emit-llvm-bc` is not a documented interface (cw_frontend.sh). It never holds a build up: it is
-#     raced, with opt, against the real cicc and killed when it loses or runs past CFW_FE_TIMEOUT, and a unit
+#   - `cicc -lgenfe --emit-llvm-bc` is not a documented interface (cw_frontend.sh). Without CFW_KERNELS it never
+#     holds a build up: it is raced, with opt, against the real cicc and killed when it loses or runs past
+#     CFW_FE_TIMEOUT (with CFW_KERNELS the unit waits for it, up to that limit, 1800 s there), and a unit
 #     without its answer is compiled as always. A unit so large that the front end alone does not end within the
 #     limit (one was seen not to end in 40 minutes) has no device cache; CFW_FE_OPTS=--device-syntax-only, with
 #     which the front end stops before it makes IR, still gives it CFW_PARHOST. While they run, the front end and
@@ -182,6 +247,12 @@ here="$(cd "$(dirname "$0")" && pwd)"; top="$(cd "$here/../.." && pwd)"
 build=${CFW_BUILD:-$top/build.sh}          # (the self-test runs its own small build script through this)
 mode=${CFW_MODE:-use}
 case "$mode" in use|verify) ;; off) exec bash "$build" "$@" ;; *) echo "CFW_MODE=$mode: use, verify or off" >&2; exit 2 ;; esac
+kern=${CFW_KERNELS:-0}
+case "$kern" in 0|1) ;; *) echo "CFW_KERNELS=$kern: 0 or 1" >&2; exit 2 ;; esac
+# (a CFW_KJOBS that is no number would have every unit refused one by one, and the build would say nothing)
+[ "$kern" = 0 ] || case "${CFW_KJOBS:-1}" in *[!0-9]*|0) echo "CFW_KJOBS=$CFW_KJOBS: a number, 1 or more" >&2; exit 2 ;; esac
+[ "$kern" = 0 ] || [ "$mode" != verify ] ||
+  { echo "fastbuild: CFW_KERNELS=1 with CFW_MODE=verify: verify compares objects with a plain nvcc compile's, and the kernel mode's are not those bytes" >&2; exit 2; }
 # what this needs and does not find: the plain build, said aloud - and in verify mode an error, since a verify that
 # compares nothing must not look like one that passed
 plain() {
@@ -246,21 +317,53 @@ printf '#!/bin/bash\nCFW_REAL_NVCC=%q exec bash %q "$@"\n' "$nvcc_bin" "$here/cw
 optbin="$(command -v "${CFW_OPT:-opt}" 2> /dev/null || true)"
 [ -z "$optbin" ] || "$optbin" --version > /dev/null 2>&1 || { echo "fastbuild: $optbin does not run" >&2; optbin=""; }
 [ -z "$optbin" ] || export CFW_OPT="$optbin"
+# CFW_KERNELS=1 needs the three tools of the LLVM release that cicc's bitcode is: asked for, not found, is an error
+# here (a build that was asked to take one minute and silently takes five is the worse answer)
+kllvm=""
+if [ "$kern" = 1 ]; then
+  kllvm=${CFW_KLLVM:-}; [ -z "$kllvm" ] || kllvm="$(cd "$kllvm" 2> /dev/null && pwd)"
+  for t in opt llvm-dis llvm-as; do
+    [ -n "$kllvm" ] && "$kllvm/$t" --version > /dev/null 2>&1 ||
+      { echo "fastbuild: CFW_KERNELS=1 needs CFW_KLLVM: the directory with opt, llvm-dis and llvm-as of the LLVM release that cicc's bitcode is (7.0.1 for every architecture below compute_100); ${kllvm:-it is not set, or not a directory}${kllvm:+/$t does not run}" >&2; exit 2; }
+  done
+  # (a unit the mode takes is read with CFW_KLLVM's opt (cw_stages.sh); any other unit with CFW_OPT as always, and
+  #  with CFW_KLLVM's when there is no other opt here)
+  export CFW_KLLVM="$kllvm"; [ -n "$optbin" ] || { optbin="$kllvm/opt"; export CFW_OPT="$optbin"; }
+  # and they must be the release this cicc reads: a module of one empty function through llvm-as and cicc's back end
+  # (with another release's llvm-as every unit would be refused one by one, and the build would be a plain one)
+  kcicc="$root/nvvm/bin/cicc"          # (the cicc of this nvcc: the one in the key base below)
+  if [ -x "$kcicc" ] && kp="$(mktemp -d "${TMPDIR:-/tmp}/cfw-kprobe.XXXXXX")"; then
+    ( ulimit -c 0; cd "$kp" &&
+      printf '%s\n' 'target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"' \
+        'target triple = "nvptx64-nvidia-cuda"' 'define void @cfw_probe() {' '  ret void' '}' '!nvvmir.version = !{!0}' '!0 = !{i32 2, i32 0}' > p.ll &&
+      "$kllvm/llvm-as" p.ll -o p.bc && "$kcicc" -libnvvm p.bc -o p.ptx && [ -s p.ptx ] ) > /dev/null 2>&1; kr=$?; rm -rf "$kp"
+    [ $kr = 0 ] || { echo "fastbuild: CFW_KERNELS=1: $kcicc does not take the bitcode that $kllvm/llvm-as ($("$kllvm/llvm-as" --version 2> /dev/null | grep -o -m 1 'LLVM version [0-9.]*')) writes: CFW_KLLVM must hold the tools of the LLVM release that cicc's bitcode is (7.0.1 for every architecture below compute_100)" >&2; exit 2; }
+  fi
+fi
 kb() {
   echo "fastbuild 2" && echo "$real" && echo "$here" && own nvcc --version &&
   stat -L -c '%n %s %Y' "$nh"/nvcc "$nh"/ptxas "$nh"/cudafe++ "$nh"/fatbinary "$nh"/nvcc.profile "$root"/nvvm/bin/cicc "$lib"/* &&
   command -v gcc as && own gcc -v 2>&1 && as --version | head -n 1 && stat -L -c '%n %s %Y' "$(own gcc -print-prog-name=cc1plus)" &&
   { env | grep -E '^(NVCC_|CPATH=|C_INCLUDE_PATH=|CPLUS_INCLUDE_PATH=|GCC_EXEC_PREFIX=|COMPILER_PATH=|SOURCE_DATE_EPOCH=|LANG=|LC_)' | sort || true; } &&
   echo "opt $optbin" && { [ -z "$optbin" ] || "$optbin" --version; } &&
+  echo "kernels $kern" && { [ "$kern" = 0 ] || { "$kllvm/llvm-as" --version && stat -L -c '%n %s %Y' "$kllvm"/opt "$kllvm"/llvm-dis "$kllvm"/llvm-as && sha256sum < "$here/cw_kernels.py"; }; } &&
   sha256sum "$here"/cw.sh "$here"/cw_stages.sh "$here"/cw_frontend.sh "$here"/cw_splice.py "$here"/cw_irkey.sh "$here"/cw_gate.sh | cut -d' ' -f1
 }
 keybase="$(kb 2> /dev/null | sha256sum | cut -d' ' -f1)" || plain "the toolkit or the host compiler (gcc, as, cc1plus on the PATH) could not be identified" "$@"
-export CFW_PATH="$PATH" CFW_KEYBASE="$keybase" CFW_CACHE="$cache" CFW_MODE="$mode" CFW_NS="$ns" CFW_PARHOST="${CFW_PARHOST:-0}"
+export CFW_PATH="$PATH" CFW_KEYBASE="$keybase" CFW_CACHE="$cache" CFW_MODE="$mode" CFW_NS="$ns" CFW_PARHOST="${CFW_PARHOST:-0}" CFW_KERNELS="$kern"
 export CFW_LOG="${CFW_LOG:-$cache/fastbuild-$(printf '%s' "$build" | sha256sum | cut -c1-12).log}"
 : > "$CFW_LOG" || plain "cannot write $CFW_LOG" "$@"
 echo "fastbuild: mode $mode, parhost $CFW_PARHOST, cache $cache, log $CFW_LOG"
 echo "fastbuild: namespaces: $nsis"
 echo "fastbuild: device cache: $(if [ -n "$optbin" ]; then echo "on, with $optbin ($("$optbin" --version 2> /dev/null | grep -o -m 1 'LLVM version [0-9.]*'))"; else echo "OFF - no opt (CFW_OPT) to read the front end's bitcode; the object cache works as it does"; fi)"
+[ "$kern" = 0 ] || echo "fastbuild: KERNEL MODE (CFW_KERNELS=1): device code is compiled kernel by kernel, with $kllvm ($("$kllvm/llvm-as" --version 2> /dev/null | grep -o -m 1 'LLVM version [0-9.]*')). The binary is a correct build of this source, but NOT the plain build's bytes, and its results can differ in the last bits: measure and publish from a build without CFW_KERNELS"
+# (kernel mode: build.sh compiles as many units side by side as there are CPUs, and every unit would compile as many
+#  kernels at a time. One limit for all of them: lock files in a directory of this build's, one for each kernel that
+#  may be compiled at a time - CFW_KJOBS, else the CPUs this may use)
+kslots=""
+if [ "$kern" = 1 ] && kslots="$(mktemp -d "${TMPDIR:-/tmp}/cfw-kslots.XXXXXX")"; then
+  export CFW_KSLOTS="$kslots" CFW_KSLOTN="${CFW_KJOBS:-$(nproc 2> /dev/null || echo 2)}"; trap 'rm -rf "$kslots"' EXIT
+fi
 t0=$(date +%s)
 PATH="$shim/bin:$PATH" bash "$build" "$@"; rc=$?
 n() { grep -c -E "^($1) " "$CFW_LOG" || true; }
@@ -277,5 +380,7 @@ if [ "$mode" = verify ]; then
   fi
 else
   echo "fastbuild: rc=$rc in $(( $(date +%s) - t0 )) s: $(n HIT) units from the object cache, $(n MISS) compiled and stored ($(n DEV-HIT) of them with the device code from the cache, $(n DEV-MISS) device code compiled and stored, $(n 'DEV-NOKEY|DEV-NOSTORE') without a device key), $(n PASS) by the plain call (not this tool's shape), $(n 'FALLBACK|PARHOST-FALLBACK|BAD|DEV-BAD') fallbacks or failures"
+  # (kernel mode: the kernels of the units whose device code was compiled, and the units it was not used for)
+  [ "$kern" = 0 ] || echo "fastbuild: kernel mode: $(sed -n 's/^DEV-MISS .* BY KERNEL: kernels=\([0-9]*\) from_store=\([0-9]*\) compiled=\([0-9]*\) .*/\1 \2 \3/p' "$CFW_LOG" | awk '{k+=$1; s+=$2; c+=$3; u++} END {printf "%d kernels in %d units: %d from the kernel store, %d compiled", k, u, s, c}'); $(n 'KERNELS-OFF|KERNELS-REFUSED') units compiled as a whole instead"
 fi
 exit $rc

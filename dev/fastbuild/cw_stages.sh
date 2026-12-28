@@ -32,6 +32,10 @@
 #      The options of the back end and of ptxas (-ftz, -fmad, -prec_div, -O, ...) are not in the IR: they are in the
 #      key as nvcc's cicc and ptxas commands, whole.
 #      The front end and opt are raced against 2 and killed when they lose or run too long (below, CFW_FE_TIMEOUT).
+#      CFW_KERNELS=1 (fastbuild.sh, "The kernel mode"): 2 is not started. When the device cache does not hold the
+#      unit, cw_kernels.py compiles the front end's IR kernel by kernel with cicc's back end and writes the PTX,
+#      ptxas runs as printed, and the stub.c is the front end's. That PTX is not 2's, byte for byte, for every unit:
+#      the mode has a key base of its own. A unit it cannot take is compiled by 2 after all (below, at devstart).
 #   4. fatbinary, then the host compile (gcc -c)                              as nvcc
 #   CFW_PARHOST=1, device code not cached: the host compile does not wait for 2. cc1plus runs beside it (nvcc's host
 #   command with -S for -c, on a copy in DIR/h) with the front end's stub.c and a fatbin.c without its data; when
@@ -39,7 +43,9 @@
 #   host command again, whole, with the assembly as its input and -x assembler for -x c++ - so that what the command
 #   says to the assembler (-Wa,...) is said. Any doubt (a host command in which those words are not found exactly
 #   once, another stub.c, another fatbin.c frame, marker not found) and the host compile is done as in 4. This needs
-#   the front end, not opt.
+#   the front end, not opt. From a unit's second compile on it does not wait for the front end either: cc1plus is
+#   started right after 1 on the stub.c of the unit's last compile, and is kept only when the front end then writes
+#   the same bytes (below, at hoststart) - then also when the device code comes from the cache.
 # Exit 0: object written, to the seventh command's output; what the stages printed is in DIR/w/o.1 to o.6. Anything
 # else: cw.sh makes the plain nvcc call, which prints the error of a failed compile.
 here="$(cd "$(dirname "$0")" && pwd)"; D=$1; M=$D/m; F=$D/f; H=$D/h; B=$D/w
@@ -66,26 +72,65 @@ run() { eval "${c[$1]}" > "$B/o.$1" 2>&1; }
 t0=$(ms)
 run 1 || exit 1
 t1=$(ms)
-bash -c 'eval "$1" > "$3/o.3" 2>&1 && date +%s%N > "$3/t.cicc" && eval "$2" > "$3/o.4" 2>&1' _ "${c[3]}" "${c[4]}" "$B" & dev=$!
-# The front end alone, on copies of its two inputs in DIR/f, and then opt on its bitcode. They never hold the build
-# up: they are raced against 2. If cicc + ptxas are done first (CFW_FE_RACE=0: not this, for the self-test's tiny
+devstart() { bash -c 'eval "$1" > "$3/o.3" 2>&1 && date +%s%N > "$3/t.cicc" && eval "$2" > "$3/o.4" 2>&1' _ "${c[3]}" "${c[4]}" "$B" & dev=$!; }
+# CFW_KERNELS=1: cicc is not started on the whole unit. When the front end alone has written the unit's IR and the
+# device cache does not hold it, cw_kernels.py compiles each kernel as a module of its own with cicc's back end
+# (`cicc -libnvvm`), side by side, keeps each under a key of its own (CFW_DEVCACHE/k) and writes one PTX from them;
+# ptxas then runs as nvcc printed it. The stub.c is the front end's. That PTX is NOT the one a plain compile makes
+# (cw_kernels.py's header says how it differs), so this mode has a key base of its own (fastbuild.sh): nothing it
+# stores is ever found by a build without it. Whenever it cannot be done - a cicc line with a word cw_backend does
+# not know, no IR from the front end, cw_kernels.py refusing the unit - the unit is compiled as a whole, as always.
+kern=""; kfe=""; kbe=""; kline=""
+if [ "${CFW_KERNELS:-0}" = 1 ]; then
+  if x=$(cw_backend "${c[3]}"); then kern=1; kfe=$(sed -n 1p <<< "$x"); kbe=$(sed -n 2p <<< "$x")
+  else echo "KERNELS-OFF $CFW_UNIT (a word on the cicc line that the kernel mode does not know: ${x:0:80}; compiled as a whole)" >&9; fi
+fi
+[ -n "$kern" ] || devstart
+# CFW_PARHOST=1, the host compile beside the device compile: nvcc's host command twice - with -S, on copies in DIR/h
+# of the three files it reads (the .cpp, a stub.c, the fatbin.c without its data), and, later, as the assembler's
+# call. Taken only when each word that is changed is there once.
+#   hoststart STUB.c      starts it (hostpid, th0); false when the host command cannot be split so
+skel=$CFW_DEVCACHE/skeleton.${CFW_KEYBASE:0:16}.c; hs=""; as=""; th0=0; th1=0
+hoststart() {
+  local o1=" -o \"$obj\"" o2=" -o \"$H/CFW-host.s\"" i1="\"$cpp\"" i2="\"$B/full.s\""
+  [ "$(cw_count "${c[6]}" " -c ")" = 1 ] && [ "$(cw_count "${c[6]}" " -x c++ ")" = 1 ] && [ "$(cw_count "${c[6]}" "$o1")" = 1 ] && [ "$(cw_count "${c[6]}" "$i1")" = 1 ] &&
+    rm -f "$H"/* && cp "$cpp" "$H/" && cp "$1" "$H/$(basename "$stub")" && cp "$skel" "$H/$(basename "$fb")" || return 1
+  hs=${c[6]/"$o1"/$o2}; hs=${hs/ -c / -S }; hs=${hs//"$M/"/$H/}; as=${c[6]/ -x c++ / -x assembler }; as=${as/"$i1"/$i2}
+  TMPDIR="$H" bash -c 'eval "$1" && date +%s%N > "$2/CFW-host.t"' _ "$hs" "$H" > "$B/o.6" 2>&1 & hostpid=$!; th0=$(ms)
+}
+# It needs the stub.c, which the front end writes at its end (af3.cu: 24 s). A device edit seldom changes the stub.c
+# (it holds the kernels' launch code, not their bodies), so the stub.c of this unit's last compile is kept
+# (CFW_DEVCACHE/stub, the temp directory's name taken out) and cc1plus is started on it at once. When the front end is
+# done its stub.c is compared: the same bytes, and the host compile is already that far; other bytes, or no stub.c from
+# the front end, and it is stopped and started again as before. Nothing of it is used that was not compared.
+# (kept under nvcc's host command without this compile's temp directory: the unit and its options)
+spec=""; spk=$CFW_DEVCACHE/stub/$(printf '%s\0' "$CFW_KEYBASE" "$(grep -o -E -- '--orig_src_file_name "[^"]*"' <<< "${c[3]}")" "${c[6]//"$D/"/}" | sha256sum | cut -c1-32)
+if [ "${CFW_PARHOST:-0}" = 1 ] && [ -s "$skel" ] && [ -s "$spk" ] && python3 "$here/cw_splice.py" repath "@CFW-M@/" "$M/" "$spk" "$B/spstub" 2> /dev/null; then
+  hoststart "$B/spstub" && spec=1
+fi
+# The front end alone, on copies of its two inputs in DIR/f, and then opt on its bitcode. Without CFW_KERNELS they
+# never hold the build up: they are raced against 2. If cicc + ptxas are done first (CFW_FE_RACE=0: not this, for the self-test's tiny
 # units), or CFW_FE_TIMEOUT seconds pass (default 120: af3.cu's front end takes 23 s and opt 4 s, beside 226 s of
 # cicc, and a unit that needs four times that is not worth a core), they are killed, there is no key, nothing is
 # stored and nothing they wrote is used - the stub.c is then cicc's own, and the host compile comes after it, as in 4.
 #   feok: the front end's stub.c may be used (CFW_PARHOST, a device hit)     key: and there is a device key
-key=""; hit=""; why=""; feok=""; noir=""; festub=$F/$(basename "$stub"); lim=$(( ${CFW_FE_TIMEOUT:-120} * 1000 )); opt=${CFW_OPT:-opt}
+key=""; hit=""; why=""; feok=""; noir=""; festub=$F/$(basename "$stub"); lims=${CFW_FE_TIMEOUT:-120}; opt=${CFW_OPT:-opt}
+# (kernel mode: the opt of cicc's own LLVM, and its output is kept; and nothing is raced there - the front end is the
+#  way to the device code, not a second copy of it - so the limit is only against a front end that hangs: 1800 s)
+sbc=""; [ -z "$kern" ] || { opt=$CFW_KLLVM/opt; sbc=$F/CFW-fe.s.bc; lims=${CFW_FE_TIMEOUT:-1800}; }
+lim=$(( lims * 1000 ))
 ! cw_lineinfo "${c[3]}" "${c[4]}" || why="debug or line information on the cicc or ptxas line"
 command -v "$opt" > /dev/null || noir="no opt here (CFW_OPT), so no hash of the device code"
 case " $CFW_FE_OPTS " in *syntax-only*) noir="--device-syntax-only in CFW_FE_OPTS, so no code in the front end's bitcode" ;; esac
 # (without a key the front end alone is good for CFW_PARHOST only)
 [ -n "$why" ] || [ -z "$noir" ] || [ "${CFW_PARHOST:-0}" = 1 ] || why=$noir
-[ -n "$why" ] || fe=$(cw_frontend "${c[3]//"$M/"/$F/}" "$F/CFW-fe.bc") || why="no -arch in the cicc command"
+[ -n "$why" ] || fe=$(CFW_FE_OPTS="$CFW_FE_OPTS${kfe:+ $kfe}" cw_frontend "${c[3]//"$M/"/$F/}" "$F/CFW-fe.bc") || why="no -arch in the cicc command"
 if [ -z "$why" ]; then
   cp "$ii" "$mid" "$F/" || exit 1
-  TMPDIR="$F" bash -c 'eval "$1" || exit 1; [ -n "$4" ] || CFW_OPT=$5 bash "$2" "$3" > "$3.sha" 2> /dev/null; exit 0' _ "$fe" "$here/cw_irkey.sh" "$F/CFW-fe.bc" "$noir" "$opt" > "$B/o.fe" 2>&1 & fepid=$!
+  TMPDIR="$F" bash -c 'eval "$1" || exit 1; [ -n "$4" ] || bash "$2" "$3" "$5" "$6" > "$3.sha" 2> /dev/null; exit 0' _ "$fe" "$here/cw_irkey.sh" "$F/CFW-fe.bc" "$noir" "$opt" "$sbc" > "$B/o.fe" 2>&1 & fepid=$!
   while kill -0 $fepid 2> /dev/null; do
-    if [ "${CFW_FE_RACE:-1}" = 1 ] && ! kill -0 $dev 2> /dev/null; then why="cicc + ptxas finished before the front end alone and opt"; break; fi
-    if [ $(( $(ms) - t1 )) -ge $lim ]; then why="the front end alone and opt ran past ${CFW_FE_TIMEOUT:-120} s"; break; fi
+    if [ -n "$dev" ] && [ "${CFW_FE_RACE:-1}" = 1 ] && ! kill -0 $dev 2> /dev/null; then why="cicc + ptxas finished before the front end alone and opt"; break; fi
+    if [ $(( $(ms) - t1 )) -ge $lim ]; then why="the front end alone and opt ran past $lims s"; break; fi
     sleep 0.1
   done
   # what must be there: exit 0, bitcode (the front end exits 0 on options it rejects, having written nothing) and a
@@ -104,7 +149,14 @@ if [ -z "$why" ]; then
   fi
   fepid=""
 fi
-t2=$(ms); ent=$CFW_DEVCACHE/${key:0:2}/$key; skel=$CFW_DEVCACHE/skeleton.${CFW_KEYBASE:0:16}.c; r=$$.$RANDOM
+if [ -n "$kern" ] && { [ -z "$key" ] || [ ! -s "$sbc" ]; }; then
+  echo "KERNELS-OFF $CFW_UNIT (${why:-no IR of the unit from the front end alone}; compiled as a whole)" >&9; kern=""; devstart
+fi
+if [ -n "$spec" ] && { [ -z "$feok" ] || ! cmp -s "$B/festub" "$B/spstub"; }; then
+  cw_stop "$hostpid"; r=$?; hostpid=""; spec=""; [ $r = 0 ] || exit 1
+  echo "PARHOST-RESTART $CFW_UNIT ($([ -n "$feok" ] && echo "the stub.c is not the one of the last build" || echo "no stub.c from the front end alone"): the host compile that was started on the last one is dropped)" >&9
+fi
+t2=$(ms); ent=$CFW_DEVCACHE/${key:0:2}/$key; sfx=$$.$RANDOM
 if [ -n "$key" ] && [ -s "$ent.meta" ]; then
   if zstd -d -q -f "$ent.ptx.zst" -o "$B/hit.ptx" 2> /dev/null && zstd -d -q -f "$ent.cubin.zst" -o "$B/hit.cubin" 2> /dev/null &&
      [ "$(sha256sum < "$B/hit.ptx" | cut -d' ' -f1)" = "$(sed -n 's/^ptx //p' "$ent.meta")" ] && [ "$(sha256sum < "$B/hit.cubin" | cut -d' ' -f1)" = "$(sed -n 's/^cubin //p' "$ent.meta")" ]; then
@@ -119,34 +171,44 @@ if [ -n "$key" ] && [ -s "$ent.meta" ]; then
 fi
 par=""
 if [ -z "$hit" ]; then
-  if [ "${CFW_PARHOST:-0}" = 1 ] && [ -n "$feok" ] && [ -s "$skel" ]; then
-    # nvcc's host command twice: with -S, on copies in DIR/h of the three files it reads (the stub.c with cicc's
-    # bytes, see 3), and, later, as the assembler's call. Taken only when each word that is changed is there once.
-    o1=" -o \"$obj\""; o2=" -o \"$H/CFW-host.s\""; i1="\"$cpp\""; i2="\"$B/full.s\""
-    if [ "$(cw_count "${c[6]}" " -c ")" = 1 ] && [ "$(cw_count "${c[6]}" " -x c++ ")" = 1 ] && [ "$(cw_count "${c[6]}" "$o1")" = 1 ] && [ "$(cw_count "${c[6]}" "$i1")" = 1 ] &&
-       cp "$cpp" "$H/" && cp "$B/festub" "$H/$(basename "$stub")" && cp "$skel" "$H/$(basename "$fb")"; then
-      hs=${c[6]/"$o1"/$o2}; hs=${hs/ -c / -S }; hs=${hs//"$M/"/$H/}; as=${c[6]/ -x c++ / -x assembler }; as=${as/"$i1"/$i2}
-      TMPDIR="$H" bash -c 'eval "$1" && date +%s%N > "$2/CFW-host.t"' _ "$hs" "$H" > "$B/o.6" 2>&1 & hostpid=$!; th0=$(ms)
-    else echo "PARHOST-FALLBACK $CFW_UNIT (a host command this cannot split: host compile as nvcc does it)" >&9; fi
+  if [ "${CFW_PARHOST:-0}" = 1 ] && [ -n "$feok" ] && [ -s "$skel" ] && [ -z "$hostpid" ]; then
+    # (the stub.c with cicc's bytes, see 3)
+    hoststart "$B/festub" || echo "PARHOST-FALLBACK $CFW_UNIT (a host command this cannot split: host compile as nvcc does it)" >&9
   fi
-  wait $dev; r=$?; dev=""; [ $r = 0 ] || exit 1          # (dev: reaped, so not a process to stop when this ends)
+  if [ -n "$kern" ]; then
+    # (the text of the IR, the kernels, then ptxas as nvcc printed it: one background job, ended like the device compile)
+    ( "$CFW_KLLVM/llvm-dis" "$sbc" -o "$F/CFW-fe.s.ll" > "$B/o.k" 2>&1 &&
+      python3 "$here/cw_kernels.py" build "$F/CFW-fe.s.ll" "$ptx" --store "$CFW_DEVCACHE/k" --work "$D/k" --cicc "$CICC_PATH/cicc" --llvm-as "$CFW_KLLVM/llvm-as" \
+        --opts "$kbe" --keybase "$CFW_KEYBASE" ${CFW_KJOBS:+--jobs "$CFW_KJOBS"} >> "$B/o.k" 2>&1 &&
+      date +%s%N > "$B/t.cicc" && eval "${c[4]}" > "$B/o.4" 2>&1 ) & dev=$!
+    wait $dev; r=$?; dev=""
+    if [ $r = 0 ]; then
+      kline=$(grep -m 1 '^kernels=' "$B/o.k"); rm -f "$stub"; cp "$B/festub" "$stub" && { cat "$B/o.fe"; grep -v '^kernels=' "$B/o.k" || true; } > "$B/o.3" || exit 1
+    else
+      if [ -s "$B/t.cicc" ]; then x="ptxas failed on the PTX of the kernel mode"; else x=$(grep -m 1 '^refused: ' "$B/o.k" | cut -c10-300); [ -n "$x" ] || x=$(tail -n 1 "$B/o.k" | cut -c1-300); fi
+      echo "KERNELS-REFUSED $CFW_UNIT (${x:-cw_kernels.py failed}; compiled as a whole)" >&9
+      kern=""; rm -f "$ptx" "$cubin" "$B/t.cicc"; devstart; wait $dev; r=$?; dev=""; [ $r = 0 ] || exit 1
+    fi
+  else
+    wait $dev; r=$?; dev=""; [ $r = 0 ] || exit 1          # (dev: reaped, so not a process to stop when this ends)
+  fi
   t5=$(ms); t4=$(( $(cat "$B/t.cicc") / 1000000 ))
 fi
 t6=$(ms)
 run 5 || exit 1
 t7=$(ms)
-[ -s "$skel" ] || { mkdir -p "$CFW_DEVCACHE" && python3 "$here/cw_splice.py" skeleton "$fb" "$skel.$r" 2> /dev/null && mv -f "$skel.$r" "$skel"; }
+[ -s "$skel" ] || { mkdir -p "$CFW_DEVCACHE" && python3 "$here/cw_splice.py" skeleton "$fb" "$skel.$sfx" 2> /dev/null && mv -f "$skel.$sfx" "$skel"; }
 if [ -z "$hit" ]; then
   if [ -n "$feok" ] && ! cmp -s "$stub" "$B/festub"; then echo "DEV-NOSTORE $CFW_UNIT (the front end alone wrote another stub.c than cicc: compiled, nothing stored)" >&9; feok=""
   elif [ -z "$key" ]; then echo "DEV-NOKEY $CFW_UNIT ($why: compiled, nothing stored) cicc_s=$(( (t4-t1)/1000 )) ptxas_s=$(( (t5-t4)/1000 ))" >&9
   else
     # (what ptxas printed, -Xptxas -v say, is kept with the entry when it is small, and a line in its place when not)
     if [ "$(stat -c %s "$B/o.4")" -le 65536 ]; then cp "$B/o.4" "$B/ptxas.out"; else echo "(ptxas printed $(stat -c %s "$B/o.4") bytes when this device code was compiled; not kept in the device cache)" > "$B/ptxas.out"; fi
-    mkdir -p "$CFW_DEVCACHE/${key:0:2}" && zstd -q -3 -T4 -f "$ptx" -o "$ent.ptx.zst.$r" && zstd -q -3 -T4 -f "$cubin" -o "$ent.cubin.zst.$r" && cp "$B/ptxas.out" "$ent.ptxas.out.$r" &&
-      { printf 'ptx %s\ncubin %s\ndevice_s %s\ncicc_s %s\nptxas_s %s\nunit %s\ndate %s\n' "$(sha256sum < "$ptx" | cut -d' ' -f1)" "$(sha256sum < "$cubin" | cut -d' ' -f1)" "$(( (t5-t1)/1000 ))" "$(( (t4-t1)/1000 ))" "$(( (t5-t4)/1000 ))" "$CFW_UNIT" "$(date +%FT%T)" > "$ent.meta.$r"; } &&
-      mv -f "$ent.ptx.zst.$r" "$ent.ptx.zst" && mv -f "$ent.cubin.zst.$r" "$ent.cubin.zst" && mv -f "$ent.ptxas.out.$r" "$ent.ptxas.out" && mv -f "$ent.meta.$r" "$ent.meta" ||
-      rm -f "$ent.ptx.zst.$r" "$ent.cubin.zst.$r" "$ent.ptxas.out.$r" "$ent.meta.$r"
-    echo "DEV-MISS $CFW_UNIT key=${key:0:16} ir=${ir:0:16} cudafe_ms=$((t1-t0)) frontend_opt_ms=$((t2-t1)) cicc_s=$(( (t4-t1)/1000 )) ptxas_s=$(( (t5-t4)/1000 ))" >&9
+    mkdir -p "$CFW_DEVCACHE/${key:0:2}" && zstd -q -3 -T4 -f "$ptx" -o "$ent.ptx.zst.$sfx" && zstd -q -3 -T4 -f "$cubin" -o "$ent.cubin.zst.$sfx" && cp "$B/ptxas.out" "$ent.ptxas.out.$sfx" &&
+      { printf 'ptx %s\ncubin %s\ndevice_s %s\ncicc_s %s\nptxas_s %s\nunit %s\ndate %s\n' "$(sha256sum < "$ptx" | cut -d' ' -f1)" "$(sha256sum < "$cubin" | cut -d' ' -f1)" "$(( (t5-t1)/1000 ))" "$(( (t4-t1)/1000 ))" "$(( (t5-t4)/1000 ))" "$CFW_UNIT" "$(date +%FT%T)" > "$ent.meta.$sfx"; } &&
+      mv -f "$ent.ptx.zst.$sfx" "$ent.ptx.zst" && mv -f "$ent.cubin.zst.$sfx" "$ent.cubin.zst" && mv -f "$ent.ptxas.out.$sfx" "$ent.ptxas.out" && mv -f "$ent.meta.$sfx" "$ent.meta" ||
+      rm -f "$ent.ptx.zst.$sfx" "$ent.cubin.zst.$sfx" "$ent.ptxas.out.$sfx" "$ent.meta.$sfx"
+    echo "DEV-MISS $CFW_UNIT key=${key:0:16} ir=${ir:0:16} cudafe_ms=$((t1-t0)) frontend_opt_ms=$((t2-t1)) cicc_s=$(( (t4-t1)/1000 )) ptxas_s=$(( (t5-t4)/1000 ))${kline:+ BY KERNEL: $kline}" >&9
   fi
 fi
 t8=$(ms)
@@ -157,5 +219,9 @@ if [ -n "$hostpid" ]; then
   hostpid=""
 fi
 [ -n "$par" ] || run 6 || exit 1
-echo "STAGED $CFW_UNIT fatbinary_ms=$((t7-t6)) host_compile_s=$(( ($(ms)-t8)/1000 ))${par:+ (beside the device compile: cc1plus $(( (th1-th0)/1000 )) s, then splice + as)} total_s=$(( ($(ms)-t0)/1000 ))" >&9
+# (the stub.c for the next compile of this unit to start its host compile on)
+if [ "${CFW_PARHOST:-0}" = 1 ]; then
+  mkdir -p "$CFW_DEVCACHE/stub" && python3 "$here/cw_splice.py" repath "$M/" "@CFW-M@/" "$stub" "$spk.$sfx" 2> /dev/null && mv -f "$spk.$sfx" "$spk" || rm -f "$spk.$sfx"
+fi
+echo "STAGED $CFW_UNIT fatbinary_ms=$((t7-t6)) host_compile_s=$(( ($(ms)-t8)/1000 ))${par:+ (beside the device compile${spec:+, started on the stub.c of the last build}: cc1plus $(( (th1-th0)/1000 )) s, then splice + as)} total_s=$(( ($(ms)-t0)/1000 ))" >&9
 exit 0

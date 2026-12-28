@@ -49,7 +49,8 @@
 # Log lines (CFW_LOG): HIT, MISS (compiled in stages and stored), PASS and FALLBACK (the plain call, with the reason),
 # BAD (a cached object that cannot be read or does not match its recorded sha256), VERIFY-OK, VERIFY-MISMATCH,
 # VERIFY-NEW, VERIFY-FAILED, and from cw_stages.sh DEV-HIT, DEV-MISS, DEV-NOKEY, DEV-NOSTORE, DEV-BAD,
-# PARHOST-FALLBACK, STAGED.
+# PARHOST-FALLBACK, PARHOST-RESTART, STAGED and, with CFW_KERNELS=1, KERNELS-OFF and KERNELS-REFUSED (a unit whose
+# device code was compiled as a whole after all, with the reason).
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "${CFW_KEYBASE:-}" ] || [ -z "${CFW_PATH:-}" ] || [ -z "${CFW_LOG:-}" ]; then       # (not under fastbuild.sh)
   [ -n "${CFW_REAL_NVCC:-}" ] || { echo "cw.sh: this is run by dev/fastbuild/fastbuild.sh" >&2; exit 127; }

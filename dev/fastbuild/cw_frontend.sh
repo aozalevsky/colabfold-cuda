@@ -31,6 +31,12 @@
 #     it builds the functions' IR: the stub.c, .gpu and .c are the same bytes (af3.cu and small units), the bitcode
 #     is then an empty 1.5 kB and there can be no device key - but on a unit so large that the IR is not built
 #     within CFW_FE_TIMEOUT it is what still gives CFW_PARHOST its stub.c.
+#   cw_backend 'the cicc command'      for CFW_KERNELS=1 (cw_kernels.py): the command's options in two lines
+# Line 1: what the front end alone must also be given (--gen_div_approx_ftz, which changes the IR it writes; the
+# other back-end options do not). Line 2: the back end's options as `cicc -libnvvm` spells them (-arch=, -ftz=,
+# -prec-div=, -prec-sqrt=, -fma=, -fast-math). False, printing the word, when the line holds a word that is not on
+# the list here - the cicc line that CUDA 12.4, 12.8 and 13.0 print for build.sh's nvcc call - or lacks one of the four
+# numeric options: nothing is left to a default.
 : "${CFW_FE_OPTS=}"
 shopt -u patsub_replacement 2> /dev/null          # (bash 5.2: an & in a path stays an & in ${x//a/b})
 cw_safe() {
@@ -68,4 +74,29 @@ cw_frontend() {
   arch=$(grep -o -E -- ' -arch compute_[0-9a-z]+' <<< "$c" | awk '{print $2}'); [ -n "$arch" ] || return 1
   c=$(sed -E 's# -arch compute_[0-9a-z]+##; s# -m64# --m64#; s# --no-version-ident##; s# -ftz=[01]##; s# -prec_div=[01]##; s# -prec_sqrt=[01]##; s# -fmad=[01]##; s# -fast-math##; s# --gen_div_approx_ftz##; s# -split-compile(-extended)?[ =][0-9]+##g; s# -o "[^"]*" *$##' <<< "$c")
   printf '%s\n' "${c%% *} -lgenfe --emit-llvm-bc $CFW_FE_OPTS --nv_arch $arch ${c#* } -o \"$2\""          # (the first word is cicc)
+}
+cw_backend() {
+  local a w i=0 fe="" be="" arch="" n=0 s=${1#'"$CICC_PATH/cicc" '}
+  eval "a=( ${s#cicc } )"          # (a line that cw_safe took; without the program's own name)
+  while [ $i -lt ${#a[@]} ]; do
+    w=${a[$i]}; i=$((i + 1))
+    case "$w" in
+      --orig_src_file_name|--orig_src_path_name|--include_file_name|--module_id_file_name|--gen_c_file_name|--stub_file_name|--gen_device_file_name|-o) i=$((i + 1)) ;;
+      --c++[0-9][0-9]|--gnu_version=[0-9]*|--display_error_number|--allow_managed|-m64|--no-version-ident|-tused|*.cpp1.ii) ;;
+      --static-host-stub|--device-hidden-visibility) ;;          # (CUDA 13.0: words of the front end, and they stay on its line)
+      # (compute_100 and up: the front end writes LLVM 20 bitcode and the back end is NVVM 20, in CUDA 12.8 and 13.0
+      #  alike; cw_kernels.py and the tools it is given read the LLVM 7.0.1 bitcode of compute_75 ... compute_90a)
+      -arch) arch=${a[$i]:-}; i=$((i + 1)); [[ $arch =~ ^compute_[0-9]+[a-z]?$ ]] || { echo "-arch $arch"; return 1; }
+             w=${arch#compute_}; [ "${w%[a-z]}" -lt 100 ] || { echo "-arch $arch (LLVM 20 bitcode; the kernel mode reads LLVM 7.0.1's)"; return 1; } ;;
+      -ftz=[01]) be+=" $w"; n=$((n + 1)) ;;
+      -prec_div=[01]) be+=" -prec-div=${w#*=}"; n=$((n + 1)) ;;
+      -prec_sqrt=[01]) be+=" -prec-sqrt=${w#*=}"; n=$((n + 1)) ;;
+      -fmad=[01]) be+=" -fma=${w#*=}"; n=$((n + 1)) ;;
+      -fast-math) be+=" -fast-math" ;;
+      --gen_div_approx_ftz) fe="--gen_div_approx_ftz" ;;
+      *) echo "$w"; return 1 ;;
+    esac
+  done
+  [ -n "$arch" ] && [ $n = 4 ] || { echo "not each of -arch, -ftz, -prec_div, -prec_sqrt, -fmad once"; return 1; }
+  printf '%s\n-arch=%s%s\n' "$fe" "$arch" "$be"
 }
