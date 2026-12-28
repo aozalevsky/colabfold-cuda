@@ -1590,7 +1590,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               st16.ensure();
               if (st16.pass0Ran[pb8Slot]) st16.reset(0);
               pb8Step = 1;
-            } else if (st16.dAmax) {
+            } else if (curPass > 0 && st16.dAmax) {
               if (!st16.scalesUpdated) {
                 triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st16.dAmax, st16.dScale, st16.dEpsScaled, TriP8State::MAX_SLOTS, 8.f);
                 st16.scalesUpdated = true;
@@ -3020,11 +3020,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           if (win8 && lever("gt.tin8", 2 * cs8 * C, {"gt.a8", "gt.b8"})) {
             uint8_t* gtA8 = scratch<uint8_t>("gt.a8", cs8 * C);
             uint8_t* gtB8 = scratch<uint8_t>("gt.b8", cs8 * C);
-            static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt;
+            static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, uint64_t, int, int>> zeroedGt;
             static LF_TLS const bool hookGt = (FORGET_HOOKS.push_back([] { zeroedGt.clear(); }), true);
             (void)hookGt;
             const auto gtKey = std::make_pair((const void*)gtA8, (const void*)gtB8);
-            const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, n, np8);
+            const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, n, np8);
             if (n < np8) {
               auto zit = zeroedGt.find(gtKey);
               if (zit == zeroedGt.end() || zit->second != gtShape) {

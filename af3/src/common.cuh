@@ -3320,6 +3320,26 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+inline LF_TLS uint64_t TRUNK_FOLD_GEN = 0;
+// Zero triangle input planes (a, b) whenever (L, Lp), scratch generation, or fold generation changes,
+// and clear the record when L == Lp overwrites all rows (prevents stale padding across M <-> N transitions).
+inline void ensureTriPlanesZeroed(void* a, void* b, int L, int Lp, size_t planeBytes) {
+  static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, uint64_t, int, int>> z;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { z.clear(); }), true);
+  (void)hook;
+  const auto key = std::make_pair((const void*)a, (const void*)b);
+  if (L < Lp) {
+    const auto shape = std::make_tuple((uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, L, Lp);
+    auto it = z.find(key);
+    if (it == z.end() || it->second != shape) {
+      CK(cudaMemsetAsync(a, 0, planeBytes, STREAM));
+      CK(cudaMemsetAsync(b, 0, planeBytes, STREAM));
+      z[key] = shape;
+    }
+  } else {
+    z.erase(key);
+  }
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

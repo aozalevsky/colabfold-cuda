@@ -35,3 +35,15 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
 void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
 }
+namespace trtoma {
+// Early-pass 2:1 contiguous same-chain Pairformer token coarsening (AF3_TRUNK_TOMA):
+// pool full-resolution pair/single/masks into coarse buffers (saving pre-block snapshots pairC0/singleC0),
+// and unpool back into full-resolution pair/single via residual-delta (mode 1), direct (mode 2),
+// diagonal-group protected residual-delta (mode 3, default: skips g == h on pair), or peptide-bond protected (mode 4: skips g == h or |i-j| <= 1).
+void launchPool(bool pair16, const float* pair, const float* single, const float* pairMask, const float* seqMask,
+                float* pairC, float* pairC0, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
+                const int* grpTok0, const int* grpTok1, int n, int m, int C, int Cs, cudaStream_t stream);
+void launchUnpool(bool pair16, float* pair, float* single, const float* pairC, const float* pairC0,
+                  const float* singleC, const float* singleC0, const int* tokToGrp,
+                  int n, int m, int C, int Cs, int mode, float alpha, cudaStream_t stream);
+}

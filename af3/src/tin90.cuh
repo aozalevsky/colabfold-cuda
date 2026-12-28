@@ -1428,13 +1428,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
   if (!attr) { smemAttrNamed((tin90K<false, 2, Params, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
-  if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
-    static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
-    (void)hookZ;
-    if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
-      CK(cudaMemsetAsync(a, 0, plane * C * 2, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C * 2, STREAM));
-    }
+  ensureTriPlanesZeroed(a, b, L, Lp, plane * C * 2);
+  if (L < Lp) {                              // (the padding rows are not tiles: zeroed per shape/fold)
     p.tiles = L * p.tilesRow;
   }
   p.pk = pk;
@@ -1824,13 +1819,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
     // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
     // AF3_TIN_ROWS=0 runs them as before)
+    if (skipRows) ensureTriPlanesZeroed(a, b, L, Lp, plane * C);
     if (skipRows && L < Lp) {
-      static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;   // (per thread, as run16's: AF2 --multi workers)
-      static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
-      (void)hookZ;
-      if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
-        CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
-      }
       // (claude) nor the padding COLUMN tiles past the last one holding a real column: a plane whose rows were widened for
       // alignment (pairtrack.cuh's trianglePlaneSize, 8-bit 800 -> 896 and 1200 -> 1280) keeps them zero from the memset above,
       // and its contraction reads only the first (n + 15) / 16 * 16 columns. GH200 8b, ABBA 2 x 2 x 2, the same bytes: 1200
