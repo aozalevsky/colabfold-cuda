@@ -67,11 +67,14 @@
 #     sm_90a   1,041 of 5,586 (flash90_long 312 of 440, flash90_4x4_8_tu 244 of 394, ...; af3.cu 76); 56 of 76 files
 #   So the mode has a key base of its own - nothing it stores is found by a build without it, nor the other way
 #   round -, there is no verify for it (CFW_MODE=verify with it is an error), and the build says in its output
-#   which kind it is. What the difference does to results was measured once, at sm_89: on an L40 the kernel-mode
+#   which kind it is. What the difference does to results was measured twice. On an L40 the sm_89 kernel-mode
 #   binary of 5659015d wrote the output files of the exact build, byte for byte, for seven models in four precision
-#   modes at 400 tokens (28 of 28) and for three models at 1,000 tokens, in the same time. No sm_90a binary of this
-#   mode has been run. It is for the edit-and-test loop: time and publish from a build without CFW_KERNELS, and on
-#   another card or commit hold a kernel-mode binary to the exact one first.
+#   modes at 400 tokens (28 of 28) and for three models at 1,000 tokens, in the same time. On an H100 the sm_90a
+#   kernel-mode binary of dc783849 (595 of its 5,972 kernels with other machine code than the plain build's) wrote
+#   the plain build's output files for four models in 32 cells of precision mode and size, 400 to 1,400 tokens,
+#   four processes a cell; its times were -0.89% to +0.28% of the plain binary's, where two plain processes of a
+#   cell differ by up to 1.87%. It is for the edit-and-test loop all the same: time and publish from a build
+#   without CFW_KERNELS, and on another card or commit hold a kernel-mode binary to the exact one first.
 #   A kernel's PTX is a function of its own code - the key is made of all the IR it is compiled from - and the
 #   unit's PTX of its kernels', whatever was built before. One exception, and the log shows it: a unit that was
 #   compiled as a whole because a tool failed or the front end ran out of time (below) is cached as that compile.
