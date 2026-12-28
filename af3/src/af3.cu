@@ -968,6 +968,7 @@ static int foldMain(int argc, char** argv) {
       static const int tomaMinN = getenv("AF3_TRUNK_TOMA_MINN") ? atoi(getenv("AF3_TRUNK_TOMA_MINN")) : 200;
       static const bool tomaAllowLast = getenv("AF3_TRUNK_TOMA_ALLOW_LAST") && atoi(getenv("AF3_TRUNK_TOMA_ALLOW_LAST"));
       if (!fast || !lfmath::allowApprox2() || fl90::PV_HACC_OFF || sharded(t) ||
+          (!tomaAllowLast && recycleTolerance > 0) ||
           M.flag("trunk.dialect.parallelPairformer") || M.has("trunk.pairMixerBlocks.0.singleChannels") ||
           shortPair(pairs, t.C) || t.n < tomaMinN) return 0u;
       uint32_t mask = 0u;
