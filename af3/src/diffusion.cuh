@@ -1663,19 +1663,29 @@ __device__ __forceinline__ void x8Mix8H(__half2& a, __half2& b, __half2& c, __ha
   d = __halves2half2(__low2half(__hadd2(t3, w3)), __low2half(__hsub2(t3, w3)));
 }
 // Exact orthogonal 256-ch warp Hadamard (H32 x M8)/16 in half2 registers (0 B SMEM, power-of-2 scaling).
+// Batches all 4 shfl_xor per stage to hide MIO latency and uses IEEE-754 sign-bit xor + add (bit-exact to hi ? p-a : a+p).
 __device__ __forceinline__ void x256MixH(__half2& a, __half2& b, __half2& c, __half2& d) {
   x8Mix8H(a, b, c, d);
   const __half2 q = __float2half2_rn(0.25f);
   a = __hmul2(a, q); b = __hmul2(b, q); c = __hmul2(c, q); d = __hmul2(d, q);
+  uint32_t ua = *reinterpret_cast<uint32_t*>(&a), ub = *reinterpret_cast<uint32_t*>(&b);
+  uint32_t uc = *reinterpret_cast<uint32_t*>(&c), ud = *reinterpret_cast<uint32_t*>(&d);
   const int ln = threadIdx.x & 31;
 #pragma unroll
   for (int o = 1; o <= 16; o <<= 1) {
-    const __half2 pa = __shfl_xor_sync(~0u, a, o), pb = __shfl_xor_sync(~0u, b, o);
-    const __half2 pc = __shfl_xor_sync(~0u, c, o), pd = __shfl_xor_sync(~0u, d, o);
-    const bool hi = (ln & o) != 0;
-    a = hi ? __hsub2(pa, a) : __hadd2(a, pa); b = hi ? __hsub2(pb, b) : __hadd2(b, pb);
-    c = hi ? __hsub2(pc, c) : __hadd2(c, pc); d = hi ? __hsub2(pd, d) : __hadd2(d, pd);
+    const uint32_t sgn = (ln & o) ? 0x80008000u : 0u;
+    const uint32_t pa = __shfl_xor_sync(~0u, ua, o), pb = __shfl_xor_sync(~0u, ub, o);
+    const uint32_t pc = __shfl_xor_sync(~0u, uc, o), pd = __shfl_xor_sync(~0u, ud, o);
+    ua ^= sgn; ub ^= sgn; uc ^= sgn; ud ^= sgn;
+    __half2 ha = __hadd2(*reinterpret_cast<const __half2*>(&pa), *reinterpret_cast<const __half2*>(&ua));
+    __half2 hb = __hadd2(*reinterpret_cast<const __half2*>(&pb), *reinterpret_cast<const __half2*>(&ub));
+    __half2 hc = __hadd2(*reinterpret_cast<const __half2*>(&pc), *reinterpret_cast<const __half2*>(&uc));
+    __half2 hd = __hadd2(*reinterpret_cast<const __half2*>(&pd), *reinterpret_cast<const __half2*>(&ud));
+    ua = *reinterpret_cast<uint32_t*>(&ha); ub = *reinterpret_cast<uint32_t*>(&hb);
+    uc = *reinterpret_cast<uint32_t*>(&hc); ud = *reinterpret_cast<uint32_t*>(&hd);
   }
+  a = *reinterpret_cast<__half2*>(&ua); b = *reinterpret_cast<__half2*>(&ub);
+  c = *reinterpret_cast<__half2*>(&uc); d = *reinterpret_cast<__half2*>(&ud);
 }
 // Exact FP32 pack-time transposed 256-ch Hadamard (H32 x M8^T)/16 across rows of (C, N), C % 256 == 0.
 __global__ void __launch_bounds__(32) x256MixRowsK(const half* __restrict__ src, half* __restrict__ dst, int C, int N) {
@@ -1748,13 +1758,13 @@ __global__ void x8MixRowsK(const half* __restrict__ src, half* __restrict__ dst,
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool BCAST = false, bool SH_COND = false>
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool BCAST = false, bool SH_COND = false, bool X256 = false>
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (SH_COND ? 8 : (MB5 ? 5 : 4)))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0, uint8_t* out8 = nullptr) {
-  bool x8mix = false, x256mix = false;          // (#867 / H256: negative scale asks for 8-ch or <-512 256-ch mix)
-  if constexpr (FAST_A2 && V8 && ACT_BF16 && !RAW && PRE_ALL && (E8 || E8X)) { x256mix = e8 < -512.f; x8mix = e8 < 0.f; e8 = x256mix ? -(e8 + 1024.f) : fabsf(e8); }
+  bool x8mix = false;                           // (#867: a negative scale asks for the 8-channel mix; only the half2 e4m3 sites
+  if constexpr (FAST_A2 && V8 && ACT_BF16 && !RAW && PRE_ALL && (E8 || E8X)) { x8mix = e8 < 0.f; e8 = fabsf(e8); }   //  honour it, every other instance is unchanged)
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
@@ -1909,7 +1919,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         if constexpr (E8) {
           uint2 packed8;
           { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-            if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
             packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
             packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
@@ -2026,7 +2036,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         if constexpr (E8) {
           uint2 packed8;
           { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-            if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
             packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
             packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
@@ -2036,7 +2046,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
           uint2 packed8;
           { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-            if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
             packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
             packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(out8 + base + h * 256) = packed8;
@@ -2139,7 +2149,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         if constexpr (E8) {
           uint2 packed8;
           { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-            if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
             packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
             packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
@@ -2149,7 +2159,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
           uint2 packed8;
           { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-            if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
             packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
             packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(out8 + base + h * 256) = packed8;
@@ -2874,12 +2884,12 @@ inline bool aggLnLaunch(dim3 grid, dim3 block, const half* projected, const int*
 // SH_COND=true stages sigmoid(scale) and shift once across 2 warps into 3 KiB SMEM, cutting register
 // footprint 54 -> 44/46 regs (48 regs/thr after 256-reg warp rounding = 8 CTAs/SM = 1,056 CTAs/wave
 // on 132 SM, 912 on 114 SM, vs 7 CTAs/SM = 924 / 798 without SH_COND; verified via cuda_occupancy.h).
-template <bool E8, bool SH_COND = false, int LB_SH = 8>
+template <bool E8, bool SH_COND = false, int LB_SH = 8, bool X256 = false>
 __global__ void __launch_bounds__(160, SH_COND ? LB_SH : 7)
 adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
                int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
-  bool x8mix = false, x256mix = false;          // (#867 / H256)
-  if constexpr (E8) { x256mix = e8 < -512.f; x8mix = e8 < 0.f; e8 = x256mix ? -(e8 + 1024.f) : fabsf(e8); }
+  bool x8mix = false;                           // (#867)
+  if constexpr (E8) { x8mix = e8 < 0.f; e8 = fabsf(e8); }
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
@@ -2983,7 +2993,7 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
     if constexpr (E8) {
       uint2 packed8;
       { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
-        if (x256mix) { x256MixH(m01, m23, m45, m67); } else if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+        if constexpr (X256) { x256MixH(m01, m23, m45, m67); } else { if (x8mix) { x8Mix8H(m01, m23, m45, m67); } }
         packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
         packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
       *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + off) = packed8;
@@ -3043,36 +3053,36 @@ __device__ __forceinline__ void adalnE8Lb12EmitChunk(uint8_t* dstBase, uint4 a, 
     if constexpr (X8MIX == 2) {
       asm volatile(
         "{\n"
-        "  .reg .b32 q, p, s, d, ln;\n"
+        "  .reg .b32 q, ln, p0, p1, p2, p3;\n"
         "  .reg .pred hi;\n"
         "  mov.b32 q, 0x34003400;\n"
         "  mul.rn.f16x2 %0, %0, q; mul.rn.f16x2 %1, %1, q; mul.rn.f16x2 %2, %2, q; mul.rn.f16x2 %3, %3, q;\n"
         "  mov.u32 ln, %%tid.x;\n"
-        "  and.b32 q, ln, 1; setp.ne.u32 hi, q, 0;\n"
-        "  shfl.sync.bfly.b32 p, %0, 1, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %0; add.rn.f16x2 s, %0, p; selp.b32 %0, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %1, 1, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %1; add.rn.f16x2 s, %1, p; selp.b32 %1, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %2, 1, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %2; add.rn.f16x2 s, %2, p; selp.b32 %2, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %3, 1, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %3; add.rn.f16x2 s, %3, p; selp.b32 %3, d, s, hi;\n"
-        "  and.b32 q, ln, 2; setp.ne.u32 hi, q, 0;\n"
-        "  shfl.sync.bfly.b32 p, %0, 2, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %0; add.rn.f16x2 s, %0, p; selp.b32 %0, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %1, 2, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %1; add.rn.f16x2 s, %1, p; selp.b32 %1, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %2, 2, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %2; add.rn.f16x2 s, %2, p; selp.b32 %2, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %3, 2, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %3; add.rn.f16x2 s, %3, p; selp.b32 %3, d, s, hi;\n"
-        "  and.b32 q, ln, 4; setp.ne.u32 hi, q, 0;\n"
-        "  shfl.sync.bfly.b32 p, %0, 4, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %0; add.rn.f16x2 s, %0, p; selp.b32 %0, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %1, 4, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %1; add.rn.f16x2 s, %1, p; selp.b32 %1, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %2, 4, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %2; add.rn.f16x2 s, %2, p; selp.b32 %2, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %3, 4, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %3; add.rn.f16x2 s, %3, p; selp.b32 %3, d, s, hi;\n"
-        "  and.b32 q, ln, 8; setp.ne.u32 hi, q, 0;\n"
-        "  shfl.sync.bfly.b32 p, %0, 8, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %0; add.rn.f16x2 s, %0, p; selp.b32 %0, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %1, 8, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %1; add.rn.f16x2 s, %1, p; selp.b32 %1, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %2, 8, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %2; add.rn.f16x2 s, %2, p; selp.b32 %2, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %3, 8, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %3; add.rn.f16x2 s, %3, p; selp.b32 %3, d, s, hi;\n"
-        "  and.b32 q, ln, 16; setp.ne.u32 hi, q, 0;\n"
-        "  shfl.sync.bfly.b32 p, %0, 16, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %0; add.rn.f16x2 s, %0, p; selp.b32 %0, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %1, 16, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %1; add.rn.f16x2 s, %1, p; selp.b32 %1, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %2, 16, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %2; add.rn.f16x2 s, %2, p; selp.b32 %2, d, s, hi;\n"
-        "  shfl.sync.bfly.b32 p, %3, 16, 0x1f, 0xffffffff; sub.rn.f16x2 d, p, %3; add.rn.f16x2 s, %3, p; selp.b32 %3, d, s, hi;\n"
+        "  and.b32 q, ln, 1; setp.ne.u32 hi, q, 0; selp.b32 q, 0x80008000, 0, hi;\n"
+        "  shfl.sync.bfly.b32 p0, %0, 1, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p1, %1, 1, 0x1f, 0xffffffff;\n"
+        "  shfl.sync.bfly.b32 p2, %2, 1, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p3, %3, 1, 0x1f, 0xffffffff;\n"
+        "  xor.b32 %0, %0, q; xor.b32 %1, %1, q; xor.b32 %2, %2, q; xor.b32 %3, %3, q;\n"
+        "  add.rn.f16x2 %0, p0, %0; add.rn.f16x2 %1, p1, %1; add.rn.f16x2 %2, p2, %2; add.rn.f16x2 %3, p3, %3;\n"
+        "  and.b32 q, ln, 2; setp.ne.u32 hi, q, 0; selp.b32 q, 0x80008000, 0, hi;\n"
+        "  shfl.sync.bfly.b32 p0, %0, 2, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p1, %1, 2, 0x1f, 0xffffffff;\n"
+        "  shfl.sync.bfly.b32 p2, %2, 2, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p3, %3, 2, 0x1f, 0xffffffff;\n"
+        "  xor.b32 %0, %0, q; xor.b32 %1, %1, q; xor.b32 %2, %2, q; xor.b32 %3, %3, q;\n"
+        "  add.rn.f16x2 %0, p0, %0; add.rn.f16x2 %1, p1, %1; add.rn.f16x2 %2, p2, %2; add.rn.f16x2 %3, p3, %3;\n"
+        "  and.b32 q, ln, 4; setp.ne.u32 hi, q, 0; selp.b32 q, 0x80008000, 0, hi;\n"
+        "  shfl.sync.bfly.b32 p0, %0, 4, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p1, %1, 4, 0x1f, 0xffffffff;\n"
+        "  shfl.sync.bfly.b32 p2, %2, 4, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p3, %3, 4, 0x1f, 0xffffffff;\n"
+        "  xor.b32 %0, %0, q; xor.b32 %1, %1, q; xor.b32 %2, %2, q; xor.b32 %3, %3, q;\n"
+        "  add.rn.f16x2 %0, p0, %0; add.rn.f16x2 %1, p1, %1; add.rn.f16x2 %2, p2, %2; add.rn.f16x2 %3, p3, %3;\n"
+        "  and.b32 q, ln, 8; setp.ne.u32 hi, q, 0; selp.b32 q, 0x80008000, 0, hi;\n"
+        "  shfl.sync.bfly.b32 p0, %0, 8, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p1, %1, 8, 0x1f, 0xffffffff;\n"
+        "  shfl.sync.bfly.b32 p2, %2, 8, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p3, %3, 8, 0x1f, 0xffffffff;\n"
+        "  xor.b32 %0, %0, q; xor.b32 %1, %1, q; xor.b32 %2, %2, q; xor.b32 %3, %3, q;\n"
+        "  add.rn.f16x2 %0, p0, %0; add.rn.f16x2 %1, p1, %1; add.rn.f16x2 %2, p2, %2; add.rn.f16x2 %3, p3, %3;\n"
+        "  and.b32 q, ln, 16; setp.ne.u32 hi, q, 0; selp.b32 q, 0x80008000, 0, hi;\n"
+        "  shfl.sync.bfly.b32 p0, %0, 16, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p1, %1, 16, 0x1f, 0xffffffff;\n"
+        "  shfl.sync.bfly.b32 p2, %2, 16, 0x1f, 0xffffffff; shfl.sync.bfly.b32 p3, %3, 16, 0x1f, 0xffffffff;\n"
+        "  xor.b32 %0, %0, q; xor.b32 %1, %1, q; xor.b32 %2, %2, q; xor.b32 %3, %3, q;\n"
+        "  add.rn.f16x2 %0, p0, %0; add.rn.f16x2 %1, p1, %1; add.rn.f16x2 %2, p2, %2; add.rn.f16x2 %3, p3, %3;\n"
         "}\n"
         : "+r"(a.x), "+r"(a.y), "+r"(a.z), "+r"(a.w) :: "memory");
     }
@@ -3291,17 +3301,38 @@ inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, co
   }
   const bool useSh = (shEnv >= 2) || (shEnv == 1 && w8 < w7);
   if (useSh) {
-    auto ks = adaLnNoResW32K<E8, true, 8>;
-    static LF_TLS bool cSet = false;
-    if (!cSet) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet = true; }
     // (#867: the handshake sits AT the launch of a kernel that honours a negative e8 - adaLnNoResW32K<true, *> - and nowhere
     //  above it: a branch added in front of these two launches for another writer keeps the plain scale. ChatGPT's merge trace.)
     const float e8s = E8 ? adalnE8Mix(e8) : e8;
+    if constexpr (E8) {
+      if (e8s < -512.f) {
+        const float ae8 = -(e8s + 1024.f);
+        auto ks = adaLnNoResW32K<true, true, 8, true>;
+        static LF_TLS bool cSet256 = false;
+        if (!cSet256) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet256 = true; }
+        if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, ae8, aProp);
+        else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, ae8, aProp);
+        return;
+      }
+    }
+    auto ks = adaLnNoResW32K<E8, true, 8>;
+    static LF_TLS bool cSet = false;
+    if (!cSet) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet = true; }
     if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
     else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8s, aProp);
     return;
   }
   const float e8w = E8 ? adalnE8Mix(e8) : e8;       // (#867, as above)
+  if constexpr (E8) {
+    if (e8w < -512.f) {
+      const float ae8 = -(e8w + 1024.f);
+      if (usePdl) pdlLaunch(adaLnNoResW32K<true, false, 8, true>, dim3((unsigned)period), dim3(160), 0,
+                            act, scale, shift, lds, out, period, ae8, aProp);
+      else        adaLnNoResW32K<true, false, 8, true><<<(unsigned)period, 160, 0, STREAM>>>(
+                            act, scale, shift, lds, out, period, ae8, aProp);
+      return;
+    }
+  }
   if (usePdl) pdlLaunch(adaLnNoResW32K<E8, false, 8>, dim3((unsigned)period), dim3(160), 0,
                         act, scale, shift, lds, out, period, e8w, aProp);
   else        adaLnNoResW32K<E8, false, 8><<<(unsigned)period, 160, 0, STREAM>>>(
@@ -3365,12 +3396,34 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     const bool gaaShCond8 = DT_ACT_F16 && gaaR72 && (gaaShCond8Env >= 0 ? (gaaShCond8Env > 0)
                         : (period > 5 * smC && period <= 8 * smC));
                     if (gaaShCond8) {
+                      const float e8s = adalnE8Mix(ADALN_E8);      // (#867 / H256: a FAST_A2 instance)
+                      if (e8s < -512.f) {
+                        const float ae8 = -(e8s + 1024.f);
+                        auto ks = gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true, true>;
+                        static LF_TLS bool c8_256 = false;
+                        if (!c8_256 && gaaShCond8Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c8_256 = true; }
+                        if (pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ae8, aProp, (uint8_t*)nullptr);
+                        else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ae8, aProp, (uint8_t*)nullptr);
+                        return;
+                      }
                       auto ks = gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true>;
                       static LF_TLS bool c8 = false;
                       if (!c8 && gaaShCond8Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c8 = true; }
-                      const float e8s = adalnE8Mix(ADALN_E8);      // (#867: a FAST_A2 instance)
                       if (pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, e8s, aProp, (uint8_t*)nullptr);
                       else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, e8s, aProp, (uint8_t*)nullptr);
+                      return;
+                    }
+                    const float e8k = (DT_ACT_F16 || (v8 && gaaA2)) ? adalnE8Mix(ADALN_E8) : ADALN_E8;      // (#867 / H256: only FAST_A2 instances mix)
+                    if (e8k < -512.f) {
+                      const float ae8 = -(e8k + 1024.f);
+                      auto k256 = DT_ACT_F16
+                                    ? (gaaBcast8 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, true, false, true>
+                                                 : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, false, true>
+                                                           : gatedAddAdaLnW32K<false, 1, true, true, true, true, false, false, true, true, false, false, true>))
+                                    : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, false, false, false, true>
+                                              : gatedAddAdaLnW32K<false, 1, true, true, true, true, false, false, true, false, false, false, true>);
+                      if (pdl8) pdlLaunch(k256, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ae8, aProp, (uint8_t*)nullptr);
+                      else k256<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ae8, aProp, (uint8_t*)nullptr);
                       return;
                     }
                     auto k = DT_ACT_F16
@@ -3382,7 +3435,6 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                               : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true>
                                                         : gatedAddAdaLnW32K<false, 1, true, true, true, true, false>))
                                      : gatedAddAdaLnW32K<false, 1, true, true, true, false>);
-                    const float e8k = (DT_ACT_F16 || (v8 && gaaA2)) ? adalnE8Mix(ADALN_E8) : ADALN_E8;      // (#867: only the FAST_A2 instances mix)
                     if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, e8k, aProp, (uint8_t*)nullptr);
                     else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, e8k, aProp, (uint8_t*)nullptr);
                     return;
@@ -4707,7 +4759,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const char* qkvg8Str = getenv("AF3_QKVG8");
       qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() && !fl90::PV_TRUNK_REDONE ? 6 : 3) : 0);
       static const int qkvg8Mid = getenv("AF3_QKVG8_MID") ? atoi(getenv("AF3_QKVG8_MID")) : 0;
-      if (qkvg8Mid > 0 && qkvg8Mode == 6 && af3OwnQ8 == 1 && lfmath::allowApprox2() && lfmath::DTRIM_LATE && !lfmath::DIFF_LATE_1A) {
+      if ((qkvg8Mid == 3 || qkvg8Mid == 4) && qkvg8Mode == 6 && af3OwnQ8 == 1 && lfmath::allowApprox2() && lfmath::DTRIM_LATE && !lfmath::DIFF_LATE_1A) {
         qkvg8Mode = qkvg8Mid;
       }
       static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
