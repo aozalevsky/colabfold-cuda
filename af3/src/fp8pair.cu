@@ -70,11 +70,13 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
 namespace trtoma {
 template <class T> static __device__ __forceinline__ float toF(T v) {
   if constexpr (std::is_same_v<T, float>) return v;
+  else if constexpr (std::is_same_v<T, half>) return __half2float(v);
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __bfloat162float(v);
   else return zs::toF(v);
 }
 template <class T> static __device__ __forceinline__ T fromF(float v) {
   if constexpr (std::is_same_v<T, float>) return v;
+  else if constexpr (std::is_same_v<T, half>) return __float2half(v);
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16(v);
   else return zs::fromF(v);
 }
@@ -95,7 +97,7 @@ __global__ void poolSingleMaskK(const float* __restrict__ single, const float* _
 
 template <class PT>
 __global__ void poolPairK(const PT* __restrict__ pair, const float* __restrict__ pairMask,
-                          PT* __restrict__ pairC, PT* __restrict__ pairC0, float* __restrict__ pairMaskC,
+                          PT* __restrict__ pairC, float* __restrict__ pairMaskC,
                           const int* __restrict__ grpTok0, const int* __restrict__ grpTok1, int n, int m, int C) {
   const int g = (int)blockIdx.y, h = (int)blockIdx.x;
   if (g >= m || h >= m) return;
@@ -112,9 +114,7 @@ __global__ void poolPairK(const PT* __restrict__ pair, const float* __restrict__
     if (j1 >= 0) sum += toF(pair[b01 + c]);
     if (i1 >= 0) sum += toF(pair[b10 + c]);
     if (i1 >= 0 && j1 >= 0) sum += toF(pair[b11 + c]);
-    const PT out = fromF<PT>(sum * inv);
-    pairC[dstBase + c] = out;
-    pairC0[dstBase + c] = out;
+    pairC[dstBase + c] = fromF<PT>(sum * inv);
   }
   if (threadIdx.x == 0) {
     float ms = pairMask[(size_t)i0 * n + j0];
@@ -126,39 +126,73 @@ __global__ void poolPairK(const PT* __restrict__ pair, const float* __restrict__
 }
 
 __global__ void unpoolSingleK(float* __restrict__ single, const float* __restrict__ singleC, const float* __restrict__ singleC0,
-                              const int* __restrict__ tokToGrp, int n, int Cs, int mode, float alpha) {
+                              const int* __restrict__ grpTok0, const int* __restrict__ grpTok1, int m, int Cs, int mode, float alpha) {
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t total = (size_t)n * Cs;
+  const size_t total = (size_t)m * Cs;
   if (idx >= total) return;
-  const int i = (int)(idx / Cs), c = (int)(idx % Cs);
-  const int g = tokToGrp[i];
-  const size_t src = (size_t)g * Cs + c;
-  if (mode == 2) single[idx] = singleC[src];
-  else single[idx] += alpha * (singleC[src] - singleC0[src]);
+  const int g = (int)(idx / Cs), c = (int)(idx % Cs);
+  const int t0 = grpTok0[g], t1 = grpTok1[g];
+  const float sc = singleC[idx];
+  if (mode == 2) {
+    single[(size_t)t0 * Cs + c] = sc;
+    if (t1 >= 0) single[(size_t)t1 * Cs + c] = sc;
+  } else {
+    const float d = sc - singleC0[idx];
+    single[(size_t)t0 * Cs + c] += alpha * d;
+    if (t1 >= 0) single[(size_t)t1 * Cs + c] += alpha * d;
+  }
 }
 
 template <class PT>
-__global__ void unpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pairC, const PT* __restrict__ pairC0,
-                            const int* __restrict__ tokToGrp, int n, int m, int C, int mode, float alpha) {
-  const int i = (int)blockIdx.y, j = (int)blockIdx.x;
-  if (i >= n || j >= n) return;
-  const int g = tokToGrp[i], h = tokToGrp[j];
-  if (mode == 3 && g == h) return;
-  if (mode == 4 && (g == h || (i - j <= 1 && j - i <= 1))) return;
-  const size_t dstBase = ((size_t)i * n + j) * C;
+__global__ void unpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pairC,
+                            const int* __restrict__ grpTok0, const int* __restrict__ grpTok1,
+                            int n, int m, int C, int mode, float alpha) {
+  const int g = (int)blockIdx.y, h = (int)blockIdx.x;
+  if (g >= m || h >= m) return;
+  const int i0 = grpTok0[g], i1 = grpTok1[g];
+  if (g == h) {
+    if (mode == 3 || mode == 4) return;
+    if (mode == 5 && i1 >= 0) return;
+  }
+  const int j0 = grpTok0[h], j1 = grpTok1[h];
+  const float inv = (i1 >= 0 && j1 >= 0) ? 0.25f : ((i1 >= 0 || j1 >= 0) ? 0.5f : 1.f);
   const size_t srcBase = ((size_t)g * m + h) * C;
+  const size_t b00 = ((size_t)i0 * n + j0) * C;
+  const size_t b01 = j1 >= 0 ? ((size_t)i0 * n + j1) * C : 0;
+  const size_t b10 = i1 >= 0 ? ((size_t)i1 * n + j0) * C : 0;
+  const size_t b11 = (i1 >= 0 && j1 >= 0) ? ((size_t)i1 * n + j1) * C : 0;
+  const bool w00 = !(mode == 4 && (i0 - j0 <= 1 && j0 - i0 <= 1));
+  const bool w01 = j1 >= 0 && !(mode == 4 && (i0 - j1 <= 1 && j1 - i0 <= 1));
+  const bool w10 = i1 >= 0 && !(mode == 4 && (i1 - j0 <= 1 && j0 - i1 <= 1));
+  const bool w11 = (i1 >= 0 && j1 >= 0) && !(mode == 4 && (i1 - j1 <= 1 && j1 - i1 <= 1));
   for (int c = (int)threadIdx.x; c < C; c += (int)blockDim.x) {
+    const PT pc = pairC[srcBase + c];
     if (mode == 2) {
-      pair[dstBase + c] = pairC[srcBase + c];
+      pair[b00 + c] = pc;
+      if (j1 >= 0) pair[b01 + c] = pc;
+      if (i1 >= 0) pair[b10 + c] = pc;
+      if (i1 >= 0 && j1 >= 0) pair[b11 + c] = pc;
     } else {
-      const float d = toF(pairC[srcBase + c]) - toF(pairC0[srcBase + c]);
-      pair[dstBase + c] = fromF<PT>(toF(pair[dstBase + c]) + alpha * d);
+      const float v00 = toF(pair[b00 + c]);
+      const float v01 = j1 >= 0 ? toF(pair[b01 + c]) : 0.f;
+      const float v10 = i1 >= 0 ? toF(pair[b10 + c]) : 0.f;
+      const float v11 = (i1 >= 0 && j1 >= 0) ? toF(pair[b11 + c]) : 0.f;
+      float sum = v00;
+      if (j1 >= 0) sum += v01;
+      if (i1 >= 0) sum += v10;
+      if (i1 >= 0 && j1 >= 0) sum += v11;
+      const PT c0 = fromF<PT>(sum * inv);
+      const float d = toF(pc) - toF(c0);
+      if (w00) pair[b00 + c] = fromF<PT>(v00 + alpha * d);
+      if (w01) pair[b01 + c] = fromF<PT>(v01 + alpha * d);
+      if (w10) pair[b10 + c] = fromF<PT>(v10 + alpha * d);
+      if (w11) pair[b11 + c] = fromF<PT>(v11 + alpha * d);
     }
   }
 }
 
 void launchPool(bool pair16, const float* pair, const float* single, const float* pairMask, const float* seqMask,
-                float* pairC, float* pairC0, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
+                float* pairC, float* singleC, float* singleC0, float* pairMaskC, float* seqMaskC,
                 const int* grpTok0, const int* grpTok1, int n, int m, int C, int Cs, cudaStream_t stream) {
   const size_t sTot = (size_t)m * Cs;
   poolSingleMaskK<<<(unsigned)((sTot + 255) / 256), 256, 0, stream>>>(
@@ -168,7 +202,7 @@ void launchPool(bool pair16, const float* pair, const float* single, const float
   auto go = [&](auto ptag) {
     using PT = typename decltype(ptag)::type;
     poolPairK<PT><<<grid, thr, 0, stream>>>(
-        reinterpret_cast<const PT*>(pair), pairMask, reinterpret_cast<PT*>(pairC), reinterpret_cast<PT*>(pairC0),
+        reinterpret_cast<const PT*>(pair), pairMask, reinterpret_cast<PT*>(pairC),
         pairMaskC, grpTok0, grpTok1, n, m, C);
   };
   struct BF { using type = zs::T; }; struct BO { using type = __nv_bfloat16; }; struct FL { using type = float; };
@@ -177,23 +211,58 @@ void launchPool(bool pair16, const float* pair, const float* single, const float
   else go(FL{});
 }
 
-void launchUnpool(bool pair16, float* pair, float* single, const float* pairC, const float* pairC0,
-                  const float* singleC, const float* singleC0, const int* tokToGrp,
+void launchUnpool(bool pair16, float* pair, float* single, const float* pairC,
+                  const float* singleC, const float* singleC0, const int* grpTok0, const int* grpTok1,
                   int n, int m, int C, int Cs, int mode, float alpha, cudaStream_t stream) {
-  const size_t sTot = (size_t)n * Cs;
+  const size_t sTot = (size_t)m * Cs;
   unpoolSingleK<<<(unsigned)((sTot + 255) / 256), 256, 0, stream>>>(
-      single, singleC, singleC0, tokToGrp, n, Cs, mode, alpha);
-  const dim3 grid((unsigned)n, (unsigned)n);
+      single, singleC, singleC0, grpTok0, grpTok1, m, Cs, mode, alpha);
+  const dim3 grid((unsigned)m, (unsigned)m);
   const int thr = C >= 128 ? 128 : 64;
   auto go = [&](auto ptag) {
     using PT = typename decltype(ptag)::type;
     unpoolPairK<PT><<<grid, thr, 0, stream>>>(
-        reinterpret_cast<PT*>(pair), reinterpret_cast<const PT*>(pairC), reinterpret_cast<const PT*>(pairC0),
-        tokToGrp, n, m, C, mode, alpha);
+        reinterpret_cast<PT*>(pair), reinterpret_cast<const PT*>(pairC),
+        grpTok0, grpTok1, n, m, C, mode, alpha);
   };
   struct BF { using type = zs::T; }; struct BO { using type = __nv_bfloat16; }; struct FL { using type = float; };
   if (pair16 && zs::F16 && f8a::PAIR_BF16) go(BO{});
   else if (pair16) go(BF{});
   else go(FL{});
+}
+
+template <class TB>
+__global__ void keyMultBiasK(TB* __restrict__ bias, const int* __restrict__ grpTok1,
+                             const float* __restrict__ seqMaskC,
+                             int n, int stride, int heads, float delta) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)heads * n * n;
+  if (t >= total) return;
+  const int j = (int)(t % n);
+  if (grpTok1[j] >= 0) return;
+  if (seqMaskC && seqMaskC[j] <= 0.f) return;
+  const size_t rest = t / n;
+  const int i = (int)(rest % n);
+  const int h = (int)(rest / n);
+  const size_t off = ((size_t)h * n + i) * stride + j;
+  const float v = toF(bias[off]);
+  if (v <= -1e4f) return;
+  bias[off] = fromF<TB>(v + delta);
+}
+
+void launchKeyMultBias(half* bias, const int* grpTok1, const float* seqMaskC,
+                       int n, int stride, int heads, float delta, cudaStream_t stream) {
+  const size_t total = (size_t)heads * n * n;
+  if (total == 0) return;
+  keyMultBiasK<half><<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(
+      bias, grpTok1, seqMaskC, n, stride, heads, delta);
+}
+
+void launchKeyMultBias(float* bias, const int* grpTok1, const float* seqMaskC,
+                       int n, int stride, int heads, float delta, cudaStream_t stream) {
+  const size_t total = (size_t)heads * n * n;
+  if (total == 0) return;
+  keyMultBiasK<float><<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(
+      bias, grpTok1, seqMaskC, n, stride, heads, delta);
 }
 }  // namespace trtoma

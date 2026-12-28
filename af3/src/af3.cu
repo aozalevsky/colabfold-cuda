@@ -974,10 +974,18 @@ static int foldMain(int argc, char** argv) {
       const int maxBit = tomaAllowLast ? lastPass : (lastPass - 1);
       if (maxBit < 0) return 0u;
       const uint32_t keep = maxBit >= 31 ? ~0u : ((1u << (maxBit + 1)) - 1u);
-      return mask & keep;
+      const uint32_t eff = mask & keep;
+      if (!eff) return 0u;
+      int nBlocks = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(nBlocks) + ".singleChannels")) ++nBlocks;
+      int b0 = 0, b1 = 0; tomaBlockRange(nBlocks, b0, b1);
+      if (b0 >= b1) return 0u;
+      std::vector<int> g0, g1;
+      const int m = tomaPlanGroups(t.n, g0, g1);
+      if (!tomaEligibleShape(t.n, m, t.C, t.Cs, t.p16)) return 0u;
+      return eff;
     }();
     int lastCoarse = -1;
-    for (int p = 0; p <= lastPass; ++p) if ((tomaMask >> p) & 1u) lastCoarse = p;
+    for (int p = 0; p <= lastPass; ++p) if (unsigned(p) < 32u && ((tomaMask >> p) & 1u)) lastCoarse = p;
     const int fullStart = lastCoarse + 1;
     const bool triP8Elig = !proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
     triP8BeginFold(fullStart == 0 && triP8Elig, lastPass, t.n);
@@ -999,6 +1007,7 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
+            if (tomaMask) retirePrivateScratch("trtoma.");
             lfmath::TRUNK_COARSE = false; goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
@@ -1017,8 +1026,9 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
-      const bool tomaNow = ((tomaMask >> pass) & 1u) != 0u;
+      const bool tomaNow = unsigned(pass) < 32u && (((tomaMask >> pass) & 1u) != 0u);
       t.tomaCoarse = tomaNow;
+      t.tomaRetire = tomaNow && (pass == lastCoarse);
       if (fullStart > 0 && pass == fullStart) {
         if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
         if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
@@ -1043,7 +1053,7 @@ static int foldMain(int argc, char** argv) {
         // (#848: AF3_PV_BLK=<block>, -1 off. A job with a ligand, first attempt of the trunk only)
         static const int blkEnv = getenv("AF3_PV_BLK") ? atoi(getenv("AF3_PV_BLK")) : 17;
         fl90::PV_BLK_REDONE = fl90::PV_BLK_SAFE >= 0;     // (an earlier seed's hit: the block starts in the safe forms, no look)
-        fl90::PV_BLK_LOOK = (!tomaNow && fl90::PV_BLK_SAFE < 0 && hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
+        fl90::PV_BLK_LOOK = (fl90::PV_BLK_SAFE < 0 && hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         fl90::PV_BLK_LOOK = -1;
         static const bool blkSafe = !(getenv("AF3_PV_BLK_SAFE") && !atoi(getenv("AF3_PV_BLK_SAFE")));     // (#858)
@@ -1137,6 +1147,8 @@ static int foldMain(int argc, char** argv) {
     }
     lfmath::TRUNK_COARSE = false;
     t.tomaCoarse = false;
+    t.tomaRetire = false;
+    if (tomaMask) retirePrivateScratch("trtoma.");
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));

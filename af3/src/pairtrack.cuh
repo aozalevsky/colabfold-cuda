@@ -2309,6 +2309,11 @@ inline int gridBiasStride(int n) {
   return (n + a - 1) / a * a;
 }
 
+namespace trtoma {
+inline LF_TLS const int*   KEY_MULT_G1 = nullptr;
+inline LF_TLS const float* KEY_MULT_MASK = nullptr;
+inline LF_TLS int          KEY_MULT_M = 0;
+}
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
@@ -2509,6 +2514,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans16(n))
                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))));
         }
+        if (trtoma::KEY_MULT_G1 && n == trtoma::KEY_MULT_M && r0 == (size_t)glo)
+          trtoma::launchKeyMultBias(bias, trtoma::KEY_MULT_G1, trtoma::KEY_MULT_MASK, n, stride, heads, -1.f, STREAM);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
@@ -2660,6 +2667,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
       if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     }
+    if (trtoma::KEY_MULT_G1 && n == trtoma::KEY_MULT_M && r0 == (size_t)glo)
+      trtoma::launchKeyMultBias(bias, trtoma::KEY_MULT_G1, trtoma::KEY_MULT_MASK, n, stride, heads, fast ? -1.f : -0.69314718f, STREAM);
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;

@@ -2552,6 +2552,32 @@ inline bool bf16Kernels() {
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;
+// Stream-ordered retirement of strictly private scratchNamed buffers (never in SHARED_SLOT):
+// frees VRAM back to the pool without bumping SCRATCH_RELEASES (preserving unrelated caches like opm0).
+inline void retirePrivateScratch(const char* prefix) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone) return;
+  const size_t plen = strlen(prefix);
+  bool needSync = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first || name.compare(0, plen, prefix) != 0) continue;
+    if (pages::BUFS.count(slot.first)) { needSync = true; break; }
+  }
+  bool synced = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first || name.compare(0, plen, prefix) != 0) continue;
+    if (needSync) {
+      if (!synced) { CK(lfDeviceSynchronize()); synced = true; }
+      scratchFree(slot.first);
+    } else {
+      CK(cudaFreeAsync(slot.first, STREAM));
+    }
+    slot = {nullptr, 0};
+    SCRATCH_ASKED.erase(name);
+    ++MEM_GEN;
+  }
+  if (synced) pages::keepCardFree();
+}
 inline LF_TLS bool SCRATCH_DIRECT = false;     // (AF3: a fold on its short-of-room paths - scratchNamed)
 // (fatal false: a refusal returns null and leaves the slot empty, for a caller that can ask for less)
 template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal = true) {
