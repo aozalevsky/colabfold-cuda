@@ -6478,6 +6478,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   const E8W eo = e8Weight(fo.w), eg = e8Weight(fg.w);
   if (!eo.w || !eg.w) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
+  ensureTriPlanesZeroed(FUSE_TIN8.a8, FUSE_TIN8.b8, L, Lp, plane * C);
   ParamsTT8 p{};
   p.dAmax = PROD_P8.dAmax;
   p.dEpsScaled = PROD_P8.dEpsScaled;

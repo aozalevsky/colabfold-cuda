@@ -3347,13 +3347,25 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
 inline LF_TLS uint64_t TRUNK_FOLD_GEN = 0;
+inline LF_TLS int TRUNK_FULL_N = 0;
+struct TriPlaneZeroRec { uint64_t rel, gen; int L, Lp; size_t bytes; };
+inline std::map<std::pair<void*, void*>, std::tuple<uint64_t, uint64_t, int, int>>& triPlanesZeroMap() {
+  static LF_TLS std::map<std::pair<void*, void*>, std::tuple<uint64_t, uint64_t, int, int>> z;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { z.clear(); }), true);
+  (void)hook;
+  return z;
+}
+inline std::map<std::pair<void*, void*>, TriPlaneZeroRec>& triPlanesFullMap() {
+  static LF_TLS std::map<std::pair<void*, void*>, TriPlaneZeroRec> f;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { f.clear(); }), true);
+  (void)hook;
+  return f;
+}
 // Zero triangle input planes (a, b) whenever (L, Lp), scratch generation, or fold generation changes,
 // and clear the record when L == Lp overwrites all rows (prevents stale padding across M <-> N transitions).
 inline void ensureTriPlanesZeroed(void* a, void* b, int L, int Lp, size_t planeBytes) {
-  static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, uint64_t, int, int>> z;
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { z.clear(); }), true);
-  (void)hook;
-  const auto key = std::make_pair((const void*)a, (const void*)b);
+  auto& z = triPlanesZeroMap();
+  const auto key = std::make_pair(a, b);
   if (L < Lp) {
     const auto shape = std::make_tuple((uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, L, Lp);
     auto it = z.find(key);
@@ -3362,8 +3374,23 @@ inline void ensureTriPlanesZeroed(void* a, void* b, int L, int Lp, size_t planeB
       CK(cudaMemsetAsync(b, 0, planeBytes, STREAM));
       z[key] = shape;
     }
+    if (TRUNK_FULL_N > 0 && L == TRUNK_FULL_N)
+      triPlanesFullMap()[key] = { (uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, L, Lp, planeBytes };
   } else {
     z.erase(key);
+  }
+}
+// Restore full-resolution zero padding for all triangle planes touched at fullN before replaying a captured
+// full-resolution trunk graph after an interleaved coarse (M < fullN) pass.
+inline void rezeroTriPlanesAfterCoarse(int fullN) {
+  auto& z = triPlanesZeroMap();
+  auto& f = triPlanesFullMap();
+  for (const auto& [key, rec] : f) {
+    if (rec.rel == (uint64_t)SCRATCH_RELEASES && rec.gen == TRUNK_FOLD_GEN && rec.L == fullN && rec.L < rec.Lp) {
+      CK(cudaMemsetAsync(key.first, 0, rec.bytes, STREAM));
+      CK(cudaMemsetAsync(key.second, 0, rec.bytes, STREAM));
+      z[key] = std::make_tuple(rec.rel, rec.gen, rec.L, rec.Lp);
+    }
   }
 }
 inline LF_TLS std::map<std::string, float*> WF;
