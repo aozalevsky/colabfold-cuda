@@ -2629,6 +2629,32 @@ inline bool bf16Kernels() {
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;
+// Stream-ordered retirement of strictly private scratchNamed buffers (never in SHARED_SLOT):
+// frees VRAM back to the pool without bumping SCRATCH_RELEASES (preserving unrelated caches like opm0).
+inline void retirePrivateScratch(const char* prefix) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone) return;
+  const size_t plen = strlen(prefix);
+  bool needSync = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first || name.compare(0, plen, prefix) != 0) continue;
+    if (pages::BUFS.count(slot.first)) { needSync = true; break; }
+  }
+  bool synced = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first || name.compare(0, plen, prefix) != 0) continue;
+    if (needSync) {
+      if (!synced) { CK(lfDeviceSynchronize()); synced = true; }
+      scratchFree(slot.first);
+    } else {
+      CK(cudaFreeAsync(slot.first, STREAM));
+    }
+    slot = {nullptr, 0};
+    SCRATCH_ASKED.erase(name);
+    ++MEM_GEN;
+  }
+  if (synced) pages::keepCardFree();
+}
 inline LF_TLS bool SCRATCH_DIRECT = false;     // (AF3: a fold on its short-of-room paths - scratchNamed)
 // (fatal false: a refusal returns null and leaves the slot empty, for a caller that can ask for less)
 template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal = true) {
@@ -3403,6 +3429,54 @@ inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
 inline int confTomaGroup() { static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2; return v; }
+inline LF_TLS uint64_t TRUNK_FOLD_GEN = 0;
+inline LF_TLS int TRUNK_FULL_N = 0;
+struct TriPlaneZeroRec { uint64_t rel, gen; int L, Lp; size_t bytes; };
+inline std::map<std::pair<void*, void*>, std::tuple<uint64_t, uint64_t, int, int>>& triPlanesZeroMap() {
+  static LF_TLS std::map<std::pair<void*, void*>, std::tuple<uint64_t, uint64_t, int, int>> z;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { z.clear(); }), GEOM_HOOKS.push_back([] { z.clear(); }), true);
+  (void)hook;
+  return z;
+}
+inline std::map<std::pair<void*, void*>, TriPlaneZeroRec>& triPlanesFullMap() {
+  static LF_TLS std::map<std::pair<void*, void*>, TriPlaneZeroRec> f;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { f.clear(); }), true);
+  (void)hook;
+  return f;
+}
+// Zero triangle input planes (a, b) whenever (L, Lp), scratch generation, or fold generation changes,
+// and clear the record when L == Lp overwrites all rows (prevents stale padding across M <-> N transitions
+// and plays cleanly with C327 geomEnter(n) / AF3_CONF_TOMA via GEOM_HOOKS).
+inline void ensureTriPlanesZeroed(void* a, void* b, int L, int Lp, size_t planeBytes) {
+  auto& z = triPlanesZeroMap();
+  const auto key = std::make_pair(a, b);
+  if (L < Lp) {
+    const auto shape = std::make_tuple((uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, L, Lp);
+    auto it = z.find(key);
+    if (it == z.end() || it->second != shape) {
+      CK(cudaMemsetAsync(a, 0, planeBytes, STREAM));
+      CK(cudaMemsetAsync(b, 0, planeBytes, STREAM));
+      z[key] = shape;
+    }
+    if (TRUNK_FULL_N > 0 && L == TRUNK_FULL_N)
+      triPlanesFullMap()[key] = { (uint64_t)SCRATCH_RELEASES, TRUNK_FOLD_GEN, L, Lp, planeBytes };
+  } else {
+    z.erase(key);
+  }
+}
+// Restore full-resolution zero padding for all triangle planes touched at fullN before replaying a captured
+// full-resolution trunk graph after an interleaved coarse (M < fullN) pass.
+inline void rezeroTriPlanesAfterCoarse(int fullN) {
+  auto& z = triPlanesZeroMap();
+  auto& f = triPlanesFullMap();
+  for (const auto& [key, rec] : f) {
+    if (rec.rel == (uint64_t)SCRATCH_RELEASES && rec.gen == TRUNK_FOLD_GEN && rec.L == fullN && rec.L < rec.Lp) {
+      CK(cudaMemsetAsync(key.first, 0, rec.bytes, STREAM));
+      CK(cudaMemsetAsync(key.second, 0, rec.bytes, STREAM));
+      z[key] = std::make_tuple(rec.rel, rec.gen, rec.L, rec.Lp);
+    }
+  }
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

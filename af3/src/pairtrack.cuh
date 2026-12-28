@@ -1248,10 +1248,21 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
 
+namespace trtoma {
+inline LF_TLS const int*   KEY_MULT_G1 = nullptr;
+inline LF_TLS const float* KEY_MULT_MASK = nullptr;
+inline LF_TLS const int*   ST_KEY_MULT_G1 = nullptr;
+inline LF_TLS const float* TRI_MASK_OUT = nullptr;
+inline LF_TLS const float* TRI_MASK_IN = nullptr;
+inline LF_TLS int          KEY_MULT_M = 0;
+}
+
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
-  if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
+  const float* tomaTriM = (trtoma::TRI_MASK_OUT && n == trtoma::KEY_MULT_M) ? (outgoing ? trtoma::TRI_MASK_OUT : trtoma::TRI_MASK_IN) : nullptr;
+  if (tomaTriM) mask = tomaTriM;
+  else if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
   // stack, whose triangle is 128 wide on a 64-channel pair (protenix2's, v2, is 64). Every fused and blocked form below
@@ -1414,7 +1425,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           int p8Step = 0;
           if (p8Slot >= 0) {
             if (triP8().pass == 0) p8Step = 1;
-            else if (triP8().pass0Ran[p8Slot]) p8Step = 2;
+            else if (triP8().pass > 0 && triP8().pass0Ran[p8Slot]) p8Step = 2;
           }
           const bool p8WithAmax = (p8ModeCfg == 1);
           const void* cA = (outgoing && !fuseTin8) ? (const void*)inA8 : (const void*)inB8;
@@ -1590,7 +1601,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               st16.ensure();
               if (st16.pass0Ran[pb8Slot]) st16.reset(0);
               pb8Step = 1;
-            } else if (st16.dAmax) {
+            } else if (curPass > 0 && st16.dAmax) {
               if (!st16.scalesUpdated) {
                 triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st16.dAmax, st16.dScale, st16.dEpsScaled, TriP8State::MAX_SLOTS, 8.f);
                 st16.scalesUpdated = true;
@@ -2509,6 +2520,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans16(n))
                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))));
         }
+        if (trtoma::KEY_MULT_G1 && n == trtoma::KEY_MULT_M && r0 == (size_t)glo)
+          trtoma::launchKeyMultBias(bias, trtoma::KEY_MULT_G1, trtoma::KEY_MULT_MASK, n, stride, heads, -1.f, STREAM,
+                                    fl90::V8T_BIAST || fl90::BIAST16);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
@@ -2660,6 +2674,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
       if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     }
+    if (trtoma::KEY_MULT_G1 && n == trtoma::KEY_MULT_M && r0 == (size_t)glo)
+      trtoma::launchKeyMultBias(bias, trtoma::KEY_MULT_G1, trtoma::KEY_MULT_MASK, n, stride, heads, fast ? -1.f : -0.69314718f, STREAM);
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
@@ -2836,7 +2852,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             Wh(inPre + ".projection"), Wh(inPre + ".gate"),
             W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset")));
         if (win8) {
-          tout90::FUSE_TIN8 = { true, false, MASK_ALL_ONES ? nullptr : mask, win8, nullptr, nullptr, n, np8 };
+          const float* tmIn = (trtoma::TRI_MASK_IN && n == trtoma::KEY_MULT_M) ? trtoma::TRI_MASK_IN : (MASK_ALL_ONES ? nullptr : mask);
+          tout90::FUSE_TIN8 = { true, false, tmIn, win8, nullptr, nullptr, n, np8 };
         }
       }
     }
@@ -2861,15 +2878,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
       const int np8 = trianglePlaneSize(n);
       if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        const float* tmIn = (trtoma::TRI_MASK_IN && n == trtoma::KEY_MULT_M) ? trtoma::TRI_MASK_IN : (MASK_ALL_ONES ? nullptr : mask);
         if (toutTin16_3wgOn && !tc16::halfOk(np8, np8)) {
           tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
-                                 MASK_ALL_ONES ? nullptr : mask,
+                                 tmIn,
                                  tin90::packed4iFolded64<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"),
                                                                W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset")),
                                  nullptr, nullptr, n, np8, true };
         } else if (toutTin16On) {
           tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
-                                 MASK_ALL_ONES ? nullptr : mask,
+                                 tmIn,
                                  tin90::packed4i(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
                                  nullptr, nullptr, n, np8, false };
         }
@@ -3020,24 +3038,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           if (win8 && lever("gt.tin8", 2 * cs8 * C, {"gt.a8", "gt.b8"})) {
             uint8_t* gtA8 = scratch<uint8_t>("gt.a8", cs8 * C);
             uint8_t* gtB8 = scratch<uint8_t>("gt.b8", cs8 * C);
-            static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt;
-            static LF_TLS const bool hookGt = (FORGET_HOOKS.push_back([] { zeroedGt.clear(); }), true);
-            (void)hookGt;
-            const auto gtKey = std::make_pair((const void*)gtA8, (const void*)gtB8);
-            const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, n, np8);
-            if (n < np8) {
-              auto zit = zeroedGt.find(gtKey);
-              if (zit == zeroedGt.end() || zit->second != gtShape) {
-                CK(cudaMemsetAsync(gtA8, 0, cs8 * C, STREAM));
-                CK(cudaMemsetAsync(gtB8, 0, cs8 * C, STREAM));
-                zeroedGt[gtKey] = gtShape;
-              }
-            } else {
-              zeroedGt.erase(gtKey);
-            }
+            ensureTriPlanesZeroed(gtA8, gtB8, n, np8, cs8 * C);
             gout90::FuseTin8 ft{};
             ft.want = true;
-            ft.mask = MASK_ALL_ONES ? nullptr : mask;
+            ft.mask = (trtoma::TRI_MASK_OUT && n == trtoma::KEY_MULT_M) ? trtoma::TRI_MASK_OUT : (MASK_ALL_ONES ? nullptr : mask);
             ft.win8 = win8;
             ft.a8 = gtA8;
             ft.b8 = gtB8;

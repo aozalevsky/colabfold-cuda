@@ -5470,15 +5470,7 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
   const Folded fo = foldLn(Wout, gc, bc, nullptr);
   const Folded fg = foldLn(Wg, gi, bi, nullptr);
   const uint64_t plane = (uint64_t)Lp * Lp;
-  if (L < Lp) {
-    static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
-    (void)hookZ;
-    if (zeroed.insert(std::make_tuple((const void*)FUSE_TIN16.a16, (const void*)FUSE_TIN16.b16, L, Lp)).second) {
-      CK(cudaMemsetAsync(FUSE_TIN16.a16, 0, plane * C * 2, STREAM));
-      CK(cudaMemsetAsync(FUSE_TIN16.b16, 0, plane * C * 2, STREAM));
-    }
-  }
+  ensureTriPlanesZeroed(FUSE_TIN16.a16, FUSE_TIN16.b16, L, Lp, plane * C * 2);
   ParamsTT16_3 p{};
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -5911,15 +5903,7 @@ inline bool runGatedTin16_3WgPb8(const __nv_bfloat16* prodT, const float* gc, co
   const Folded fo = foldLn(Wout, gc, bc, nullptr);
   const Folded fg = foldLn(Wg, gi, bi, nullptr);
   const uint64_t plane = (uint64_t)Lp * Lp;
-  if (L < Lp) {
-    static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), GEOM_HOOKS.push_back([] { zeroed.clear(); }), true);
-    (void)hookZ;
-    if (zeroed.insert(std::make_tuple((const void*)FUSE_TIN16.a16, (const void*)FUSE_TIN16.b16, L, Lp)).second) {
-      CK(cudaMemsetAsync(FUSE_TIN16.a16, 0, plane * C * 2, STREAM));
-      CK(cudaMemsetAsync(FUSE_TIN16.b16, 0, plane * C * 2, STREAM));
-    }
-  }
+  ensureTriPlanesZeroed(FUSE_TIN16.a16, FUSE_TIN16.b16, L, Lp, plane * C * 2);
   ParamsTT16P8 p{};
   p.mprod = (PROD_P8.mode == 2)
     ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp, plane },
@@ -6973,6 +6957,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   const E8W eo = e8Weight(fo.w), eg = e8Weight(fg.w);
   if (!eo.w || !eg.w) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
+  ensureTriPlanesZeroed(FUSE_TIN8.a8, FUSE_TIN8.b8, L, Lp, plane * C);
   ParamsTT8 p{};
   p.dAmax = PROD_P8.dAmax;
   p.dEpsScaled = PROD_P8.dEpsScaled;

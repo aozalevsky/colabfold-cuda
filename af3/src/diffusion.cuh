@@ -7,6 +7,7 @@
 #include "sharded.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "fp8pair.h"
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -830,6 +831,47 @@ inline bool tomaTraceOn() {
   static const bool v = getenv("AF3_TOMA_TRACE") && atoi(getenv("AF3_TOMA_TRACE")) != 0;
   return v;
 }
+// Opt-in DaTMe (arXiv:2610.22370) Tweedie x0-dynamics partner selection for AF3_TOMA (0 = OFF, bit-exact stock):
+inline int diffTomaDatmeMode() {
+  static const int m = getenv("AF3_TOMA_DATME") ? atoi(getenv("AF3_TOMA_DATME")) : 0;
+  return m;
+}
+inline float diffTomaDatmeRatio() {
+  static const float r = getenv("AF3_TOMA_DATME_R") ? (float)atof(getenv("AF3_TOMA_DATME_R")) : -1.f;
+  return r;
+}
+inline float diffTomaDatmeR2() {
+  static const float r = getenv("AF3_TOMA_DATME_R2") ? (float)atof(getenv("AF3_TOMA_DATME_R2")) : -1.f;
+  return r;
+}
+inline float diffTomaDatmeAnchor() {
+  static const float a = getenv("AF3_TOMA_DATME_ANCHOR") ? (float)atof(getenv("AF3_TOMA_DATME_ANCHOR")) : -1.f;
+  return a;
+}
+inline int diffTomaDatmeMaxG() {
+  static const int g = getenv("AF3_TOMA_DATME_MAXG") ? std::clamp(atoi(getenv("AF3_TOMA_DATME_MAXG")), 2, 8) : 4;
+  return g;
+}
+inline int diffTomaDatmeScale() {
+  static const int s = getenv("AF3_TOMA_DATME_SCALE") ? std::max(2, atoi(getenv("AF3_TOMA_DATME_SCALE"))) : 4;
+  return s;
+}
+inline int diffTomaDatmeParts() {
+  static const int p = getenv("AF3_TOMA_DATME_P") ? std::max(1, atoi(getenv("AF3_TOMA_DATME_P"))) : 4;
+  return p;
+}
+inline int diffTomaDatmeRefreshStep() {
+  static const int s = getenv("AF3_TOMA_DATME_REFRESH_STEP") ? atoi(getenv("AF3_TOMA_DATME_REFRESH_STEP")) : 0;
+  return s;
+}
+inline float diffTomaDatmeAdapt() {
+  static const float a = getenv("AF3_TOMA_DATME_ADAPT") ? (float)atof(getenv("AF3_TOMA_DATME_ADAPT")) : 0.f;
+  return a;
+}
+inline bool diffTomaDatmeTrace() {
+  static const bool tr = getenv("AF3_TOMA_DATME_TRACE") && atoi(getenv("AF3_TOMA_DATME_TRACE")) != 0;
+  return tr;
+}
 
 struct TomaBiasPack24 {
   const half* src[24];
@@ -947,6 +989,101 @@ __global__ void tomaTraceStepK(const int* __restrict__ dStepIdx, int sHost,
                                int modeId, int nmVal, int maxSteps) {
   const int s = dStepIdx ? dStepIdx[0] : sHost;
   if (s >= 0 && s < maxSteps) { dTraceMode[s] = modeId; dTraceNm[s] = nmVal; }
+}
+// Extract per-token clean 3D centroids from Tweedie x0[ns][n * dense][3] using live atomMask[n * dense].
+__global__ void tomaDatmeExtractTokCoordsK(const float* __restrict__ x0, const float* __restrict__ atomMask,
+                                           float* __restrict__ tokC, int n, int dense, int ns) {
+  const int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= ns * n) return;
+  const int s = idx / n, t = idx % n;
+  const size_t aBase = (size_t)s * n * dense + (size_t)t * dense;
+  const size_t mBase = (size_t)t * dense;
+  float cx = 0.f, cy = 0.f, cz = 0.f, cnt = 0.f;
+  for (int a = 0; a < dense; ++a) {
+    if (atomMask[mBase + a] > 0.f) {
+      const size_t p = (aBase + a) * 3;
+      cx += x0[p]; cy += x0[p + 1]; cz += x0[p + 2];
+      cnt += 1.f;
+    }
+  }
+  const float inv = cnt > 0.f ? (1.f / cnt) : 0.f;
+  tokC[(size_t)idx * 3]     = cx * inv;
+  tokC[(size_t)idx * 3 + 1] = cy * inv;
+  tokC[(size_t)idx * 3 + 2] = cz * inv;
+}
+// SE(3)-invariant Tweedie x0 spatiotemporal signals (arXiv:2610.22370 Eqs. 7-8) for AF3 diffusion:
+//   M_temp(i) = mean_s sqrt(mean_j (d_{ij}(t) - d_{ij}(t-1))^2)   [exact SE(3)-invariant inter-step motion]
+//   M_spat(i) = mean_s ||c_i(t) - UpSample_s(DownSample_s(c(t)))_i||_2 [exact SE(3)-invariant 3D backbone high-freq]
+__global__ void __launch_bounds__(128)
+tomaDatmeDiffSignalsK(const float* __restrict__ cPrev, const float* __restrict__ cCur,
+                      const int* __restrict__ segBeg, const int* __restrict__ segEnd,
+                      float* __restrict__ outTemp, float* __restrict__ outSpat,
+                      int n, int ns, int scaleS) {
+  const int i = (int)blockIdx.x;
+  if (i >= n) return;
+  const float invN = n > 0 ? (1.f / (float)n) : 1.f;
+  const float invS = ns > 0 ? (1.f / (float)ns) : 1.f;
+  __shared__ float sWarp[4];
+  float tempAvg = 0.f;
+  for (int s = 0; s < ns; ++s) {
+    const float* cur = cCur + (size_t)s * n * 3;
+    const float* prv = cPrev + (size_t)s * n * 3;
+    const float xi = cur[i * 3], yi = cur[i * 3 + 1], zi = cur[i * 3 + 2];
+    const float pxi = prv[i * 3], pyi = prv[i * 3 + 1], pzi = prv[i * 3 + 2];
+    float sq = 0.f;
+    for (int j = (int)threadIdx.x; j < n; j += 128) {
+      const float dx = xi - cur[j * 3], dy = yi - cur[j * 3 + 1], dz = zi - cur[j * 3 + 2];
+      const float pdx = pxi - prv[j * 3], pdy = pyi - prv[j * 3 + 1], pdz = pzi - prv[j * 3 + 2];
+      const float dd = sqrtf(dx * dx + dy * dy + dz * dz) - sqrtf(pdx * pdx + pdy * pdy + pdz * pdz);
+      sq += dd * dd;
+    }
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    if ((threadIdx.x & 31) == 0) sWarp[threadIdx.x >> 5] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      const float tot = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+      tempAvg += sqrtf(tot * invN);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    outTemp[i] = tempAvg * invS;
+    const int sb = segBeg[i], se = segEnd[i], L = se - sb;
+    if (L <= 1) {
+      outSpat[i] = 0.f;
+      return;
+    }
+    const int sc = scaleS > 1 ? scaleS : 4;
+    const int K = (L / sc) > 1 ? (L / sc) : 1;
+    const float u = ((float)(i - sb) + 0.5f) * (float)K / (float)L - 0.5f;
+    int b0 = (int)floorf(u), b1 = b0 + 1;
+    float w1 = u - (float)b0;
+    if (b0 < 0) { b0 = 0; b1 = 0; w1 = 0.f; }
+    else if (b1 >= K) { b0 = K - 1; b1 = K - 1; w1 = 0.f; }
+    const float w0 = 1.f - w1;
+    const int lo0 = sb + (b0 * L) / K, hi0 = sb + ((b0 + 1) * L) / K;
+    const int lo1 = sb + (b1 * L) / K, hi1 = sb + ((b1 + 1) * L) / K;
+    const float inv0 = hi0 > lo0 ? (1.f / (float)(hi0 - lo0)) : 1.f;
+    const float inv1 = hi1 > lo1 ? (1.f / (float)(hi1 - lo1)) : 1.f;
+    float spatAvg = 0.f;
+    for (int s = 0; s < ns; ++s) {
+      const float* cur = cCur + (size_t)s * n * 3;
+      float ax0 = 0.f, ay0 = 0.f, az0 = 0.f;
+      for (int q = lo0; q < hi0; ++q) { ax0 += cur[q * 3]; ay0 += cur[q * 3 + 1]; az0 += cur[q * 3 + 2]; }
+      ax0 *= inv0; ay0 *= inv0; az0 *= inv0;
+      float cx = ax0, cy = ay0, cz = az0;
+      if (w1 > 0.f) {
+        float ax1 = 0.f, ay1 = 0.f, az1 = 0.f;
+        for (int q = lo1; q < hi1; ++q) { ax1 += cur[q * 3]; ay1 += cur[q * 3 + 1]; az1 += cur[q * 3 + 2]; }
+        cx = w0 * ax0 + w1 * (ax1 * inv1);
+        cy = w0 * ay0 + w1 * (ay1 * inv1);
+        cz = w0 * az0 + w1 * (az1 * inv1);
+      }
+      const float dx = cur[i * 3] - cx, dy = cur[i * 3 + 1] - cy, dz = cur[i * 3 + 2] - cz;
+      spatAvg += sqrtf(dx * dx + dy * dy + dz * dz);
+    }
+    outSpat[i] = spatAvg * invS;
+  }
 }
 inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
@@ -6537,7 +6674,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels);
 // of an A100 took 1.9 GB of it and the first step ran out at its 0.05 GB attention buffer. (The second step is the one
 // a graph captures, so the replayed steps all take the precomputed rows.)
 inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& levels) {
-  if (f.calls == 0) { f.preWanted = levels; f.usePre = false; return; }
+  if (f.calls == 0 || diffTomaDatmeMode() > 0) { f.preWanted = levels; f.usePre = false; return; }
   precomputeNow(f, levels);
 }
 // Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue.
@@ -7350,6 +7487,196 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   if (tomaTraceOn()) {
     fprintf(stderr, "[TOMA_INIT] n=%d nm=%d pairs=%d singletons=%d stride_m=%d stride8_m=%d tomaSteps=%d bmode=%d id=%d\n",
             n, f.toma.nm, f.toma.pairs, f.toma.singletons, f.toma.stride, f.toma.stride8, tomaSteps, bmode, (int)idMode);
+  }
+  return true;
+}
+
+// Opt-in DaTMe (arXiv:2610.22370) dynamic Tweedie-x0 partner selection for AF3_TOMA.
+// Builds anchor-partitioned 1D Voronoi contiguous groups [m0..m1] so all AF3_TOMA kernels run at full speed.
+inline bool prepareTomaDatme(DiffusionFold& f, int tomaSteps,
+                             const float* dTokCPrev, const float* dTokCCur, int ns,
+                             int phaseIdx, float& baseDelta, double& cumSelMs) {
+  f.toma = TomaPlan{};
+  const int mode = diffTomaDatmeMode();
+  if (mode <= 0 || tomaSteps <= 0 || !dTokCPrev || !dTokCCur) return false;
+  const std::string Tn = "diffusion.transformer";
+  const int n = f.n;
+  static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 256 : 0);
+  if (n < minN) return false;
+  const int C = (int)M.meta(Tn + ".channels");
+  const int perToken = (int)M.meta("diffusion.perTokenChannels");
+  const int heads = (int)M.meta(Tn + ".heads");
+  const int D = (int)M.meta(Tn + ".dimension");
+  const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
+                       M.has("oracle.stages.stages.transformer.act");
+  if (!DIFF_HALF || splitTokens() || sh::DLO >= 0 || ADA_RAW || M.flag(Tn + ".noResidual") ||
+      M.flag("trunk.dialect.structuralTokens") || needTap) return false;
+  if (C != 768 || perToken != 768 || heads != 16 || D != 48) return false;
+  TransformerCache& tc = TCACHE;
+  if (!tc.ready || tc.pn16 != nullptr || tc.oneBlock || tc.nblocks <= 0 || (int)tc.biasHalf.size() != tc.nblocks || !tc.biasHalf[0]) return false;
+
+  const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+  if (!asymId) return false;
+  const int* resIdx = M.has("batch.features.residueIndex") ? M.i("batch.features.residueIndex") : nullptr;
+  const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
+  const int* isLig  = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna  = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna  = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod  = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint8_t> keep1(n, 0);
+  int nProt = 0;
+  for (int i = 0; i < n; ++i) {
+    const bool masked = seqMask && (size_t)i < seqMaskLen && seqMask[i] <= 0.f;
+    const bool nonProt = (isLig && isLig[i]) || (isDna && isDna[i]) || (isRna && isRna[i]) || (isMod && isMod[i]);
+    if (masked || nonProt) keep1[i] = 1;
+    else ++nProt;
+  }
+  std::vector<int> segBeg, segEnd;
+  datme::buildPolymerSegments(n, keep1, asymId, resIdx, segBeg, segEnd);
+  int* dSegB = scratch<int>("toma.dmSegB", (size_t)n);
+  int* dSegE = scratch<int>("toma.dmSegE", (size_t)n);
+  float* dTemp = scratch<float>("toma.dmTemp", (size_t)n);
+  float* dSpat = scratch<float>("toma.dmSpat", (size_t)n);
+  const bool tr = diffTomaDatmeTrace();
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  if (tr) {
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    CK(cudaEventRecord(ev0, STREAM));
+  }
+  CK(cudaMemcpyAsync(dSegB, segBeg.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(dSegE, segEnd.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  tomaDatmeDiffSignalsK<<<(unsigned)n, 128, 0, STREAM>>>(
+      dTokCPrev, dTokCCur, dSegB, dSegE, dTemp, dSpat, n, ns, diffTomaDatmeScale());
+  std::vector<float> hTemp(n, 0.f), hSpat(n, 0.f);
+  CK(cudaMemcpyAsync(hTemp.data(), dTemp, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hSpat.data(), dSpat, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (tr) CK(cudaEventRecord(ev1, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  auto t1 = std::chrono::steady_clock::now();
+  float gpuSigMs = 0.f;
+  if (tr) {
+    CK(cudaEventElapsedTime(&gpuSigMs, ev0, ev1));
+    CK(cudaEventDestroy(ev0));
+    CK(cudaEventDestroy(ev1));
+  }
+
+  double sumD = 0.0;
+  int cntP = 0;
+  for (int i = 0; i < n; ++i) { if (!keep1[i]) { sumD += (double)hTemp[i]; ++cntP; } }
+  const float meanDelta = cntP > 0 ? (float)(sumD / cntP) : 0.f;
+  if (phaseIdx == 0 || baseDelta <= 0.f) baseDelta = std::max(meanDelta, 1e-6f);
+
+  // Reference static AF3_TOMA nm for exact matched-ratio mode (AF3_TOMA_DATME_R < 0).
+  const int keepEnds = tomaKeepEnds();
+  static const int grpStatic = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
+  int nmStatic = 0;
+  for (int i = 0; i < n; ) {
+    if (keep1[i]) { ++nmStatic; ++i; continue; }
+    int se = i + 1;
+    while (se < n && !keep1[se] && asymId[se] == asymId[i]) ++se;
+    int p = i, pEnd = se;
+    if (keepEnds && (se - i) >= 2) { ++nmStatic; ++p; pEnd = se - 1; }
+    while (grpStatic > 2 && p + grpStatic <= pEnd) { ++nmStatic; p += grpStatic; }
+    while (p + 1 < pEnd) { ++nmStatic; p += 2; }
+    while (p < se) { ++nmStatic; ++p; }
+    i = se;
+  }
+
+  datme::Config cfg{};
+  cfg.mode = mode;
+  cfg.anchorFrac = diffTomaDatmeAnchor();
+  cfg.maxGrp = diffTomaDatmeMaxG();
+  cfg.partitions = diffTomaDatmeParts();
+  cfg.contig = true;
+  cfg.seed = (uint64_t)(phaseIdx + 1) * 0x9e3779b97f4a7c15ULL;
+
+  const float rEnv = (phaseIdx > 0 && diffTomaDatmeR2() >= 0.f) ? diffTomaDatmeR2() : diffTomaDatmeRatio();
+  const float adapt = diffTomaDatmeAdapt();
+  if (rEnv < 0.f && (phaseIdx == 0 || adapt == 0.f)) {
+    cfg.targetMerge = std::max(0, n - nmStatic);
+    cfg.ratio = cntP > 0 ? (float)cfg.targetMerge / (float)cntP : 0.75f;
+  } else {
+    float rBase = (rEnv >= 0.f) ? rEnv : (cntP > 0 ? (float)(n - nmStatic) / (float)cntP : 0.75f);
+    if (phaseIdx > 0 && adapt != 0.f && baseDelta > 0.f) {
+      const float stab = std::clamp(1.f - meanDelta / baseDelta, -0.5f, 1.f);
+      rBase = std::clamp(rBase + adapt * stab, 0.20f, 0.82f);
+    }
+    cfg.ratio = std::clamp(rBase, 0.05f, 0.82f);
+    cfg.targetMerge = -1;
+  }
+
+  datme::Plan pl = datme::buildPlan(n, keep1, asymId, resIdx, hTemp, hSpat, cfg, keepEnds != 0);
+  auto t2 = std::chrono::steady_clock::now();
+
+  const int nm = pl.m;
+  int pairs = 0, singles = 0;
+  for (int g = 0; g < nm; ++g) { if (pl.m1[g] >= 0) ++pairs; else ++singles; }
+  if (nm <= 0 || pairs < 4 || nm < 16) return false;
+  const int strideM = diffusionBiasStride(nm, heads, C);
+  const size_t bElems = (size_t)heads * nm * strideM;
+  const size_t needBias = (size_t)tc.nblocks * bElems * sizeof(half);
+  if (!lever("diff.tomaBias", needBias)) return false;
+
+  const int bmode = tomaBmode();
+  TomaPlan tp{};
+  tp.nm = nm; tp.pairs = pairs; tp.singletons = singles; tp.tomaSteps = tomaSteps;
+  tp.stride = strideM;
+  tp.d_m0 = scratch<int>("toma.m0", nm);
+  tp.d_m1 = scratch<int>("toma.m1", nm);
+  tp.d_tok2m = scratch<int>("toma.tok2m", n);
+  CK(cudaMemcpyAsync(tp.d_m0, pl.m0.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(tp.d_m1, pl.m1.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(tp.d_tok2m, pl.tok2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+
+  tp.d_mask = scratch<float>("toma.mask", nm);
+  tomaMergeMaskK<<<blocks(nm), 256, 0, STREAM>>>(f.seqMask, tp.d_mask, tp.d_m0, tp.d_m1, nm);
+
+  tp.biasHalf.assign(tc.nblocks, nullptr);
+  for (int b = 0; b < tc.nblocks; ++b)
+    tp.biasHalf[b] = scratch<half>("toma.bh." + std::to_string(b), bElems);
+  for (int b0 = 0; b0 < tc.nblocks; b0 += 24) {
+    const int nb = std::min(24, tc.nblocks - b0);
+    TomaBiasPack24 bp{};
+    for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
+    tomaPoolBias24K<<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+        bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+  }
+
+  TransformerCache tcM{};
+  tcM.ready = true; tcM.n = nm; tcM.nblocks = tc.nblocks; tcM.heads = heads; tcM.stride = strideM;
+  tcM.biasHalf = tp.biasHalf;
+  encodeAllBias8(tcM, nm, "toma.b8.");
+  tp.bias8 = std::move(tcM.bias8);
+  tp.stride8 = tcM.stride8;
+  tp.ready = true;
+  f.toma = std::move(tp);
+  // Pre-size per-step ToMA activation scratch to full-n outside graph capture so multi-phase refresh
+  // (where Phase-2 nm > Phase-1 nm) never tries to grow scratch inside CUDA graph capture!
+  {
+    const size_t fullRows = (size_t)n * (size_t)std::max(1, ns);
+    (void)scratch<float>("toma.actM", fullRows * 768);
+    (void)scratch<float>("toma.actM0", fullRows * 768);
+    const int Cc = (int)M.meta("diffusion.transformer.condChannels");
+    (void)scratch<float>("toma.condM", (size_t)n * (size_t)Cc);
+  }
+  if (tr) {
+    CK(cudaStreamSynchronize(STREAM));
+    auto t3 = std::chrono::steady_clock::now();
+    const double sigMs = (double)gpuSigMs;
+    const double planMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double prepMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    cumSelMs += (sigMs + planMs + prepMs);
+    const float effR = pl.nProt > 0 ? (float)(n - nm) / (float)pl.nProt : 0.f;
+    fprintf(stderr,
+            "[DATME_DIFF] ph=%d n=%d nm=%d (static=%d) prot=%d eff_r=%.3f anchors=%d src=%d(core=%d) dst=%d max_g=%d mean_d=%.4f sig_ms=%.3f plan_ms=%.3f prep_ms=%.3f cum_ms=%.3f\n",
+            phaseIdx, n, nm, nmStatic, pl.nProt, effR, pl.nAnchors, pl.nSrcTotal, pl.nSrcCore, pl.nDst,
+            pl.maxGrpActual, meanDelta, sigMs, planMs, prepMs, cumSelMs);
+  } else {
+    cumSelMs += std::chrono::duration<double, std::milli>(t2 - t0).count();
   }
   return true;
 }
