@@ -702,9 +702,9 @@ __device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p
 // registers before global act/gate RMW. On BN=256 (168-reg cap), defers act/gate loads until after packing
 // to guarantee 0 B stack spills (REG=155..156, STK=0).
 template <int GR8>
-__device__ __forceinline__ auto dgFuseLdGate(const half* gPtr, const uint8_t* g8Ptr) {
-  if constexpr (GR8 == 0) return __ldca(reinterpret_cast<const uint4*>(gPtr));
-  else                    return __ldca(reinterpret_cast<const uint2*>(g8Ptr));
+__device__ __forceinline__ auto dgFuseLdGate(const half* gPtr, const uint8_t* g8Ptr, size_t elemOff) {
+  if constexpr (GR8 == 0) return __ldca(reinterpret_cast<const uint4*>(gPtr + elemOff));
+  else                    return __ldca(reinterpret_cast<const uint2*>(g8Ptr + elemOff));
 }
 template <int GR8>
 __device__ __forceinline__ void dgFuseApplyGate(uint4& a, uint32_t y0, uint32_t y1, uint32_t y2, uint32_t y3,
@@ -785,7 +785,7 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
 #pragma unroll
       for (int k = 0; k < MLP; ++k) {
         pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
-        pg[k] = dgFuseLdGate<GR8>(gate0 + k * 32, gate8_0 + k * 32);
+        pg[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)k * 32);
       }
     }
   }
@@ -846,7 +846,7 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
 #pragma unroll
       for (int k = 0; k < MLP; ++k) {
         pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
-        pg[k] = dgFuseLdGate<GR8>(gate0 + k * 32, gate8_0 + k * 32);
+        pg[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)k * 32);
       }
     }
   }
@@ -860,13 +860,13 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act0 + off + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate0 + off + k * 32, gate8_0 + off + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)off + (size_t)k * 32);
         }
       } else if (ok1) {
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act1 + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
         }
       }
 #pragma unroll
@@ -885,7 +885,7 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
 #pragma unroll
     for (int k = 0; k < MLP; ++k) {
       pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
-      pg[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+      pg[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
     }
   }
   if (ok1) {
@@ -897,7 +897,7 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act1 + off + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate1 + off + k * 32, gate8_1 + off + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)off + (size_t)k * 32);
         }
       }
 #pragma unroll
@@ -944,7 +944,7 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
 #pragma unroll
     for (int k = 0; k < MLP; ++k) {
       pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
-      pg[k] = dgFuseLdGate<GR8>(gate0 + k * 32, gate8_0 + k * 32);
+      pg[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)k * 32);
     }
   }
   wgmma_wait<0>();
@@ -1015,13 +1015,13 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act0 + off + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate0 + off + k * 32, gate8_0 + off + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)off + (size_t)k * 32);
         }
       } else if (ok1) {
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act1 + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
         }
       }
 #pragma unroll
@@ -1040,7 +1040,7 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
 #pragma unroll
     for (int k = 0; k < MLP; ++k) {
       pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
-      pg[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+      pg[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
     }
   }
   if (ok1) {
@@ -1052,7 +1052,7 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
 #pragma unroll
         for (int k = 0; k < MLP; ++k) {
           na[k] = dgFuseLdAct(act1 + off + k * 32, aPol);
-          ng[k] = dgFuseLdGate<GR8>(gate1 + off + k * 32, gate8_1 + off + k * 32);
+          ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)off + (size_t)k * 32);
         }
       }
 #pragma unroll
@@ -8916,7 +8916,7 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
           pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
-          pg[k] = dgFuseLdGate<GR8>(gate0 + k * 32, gate8_0 + k * 32);
+          pg[k] = dgFuseLdGate<GR8>(gate0, gate8_0, (size_t)k * 32);
         }
       }
       uint32_t yH0[16], yH1[16];
@@ -8948,13 +8948,13 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
               na[k] = dgFuseLdAct(act0 + 64 + k * 32, aPol);
-              ng[k] = dgFuseLdGate<GR8>(gate0 + 64 + k * 32, gate8_0 + 64 + k * 32);
+              ng[k] = dgFuseLdGate<GR8>(gate0, gate8_0, 64u + (size_t)k * 32);
             }
           } else if (ok1) {
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
               na[k] = dgFuseLdAct(act1 + k * 32, aPol);
-              ng[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+              ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
             }
           }
 #pragma unroll
@@ -8972,7 +8972,7 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
           pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
-          pg[k] = dgFuseLdGate<GR8>(gate1 + k * 32, gate8_1 + k * 32);
+          pg[k] = dgFuseLdGate<GR8>(gate1, gate8_1, (size_t)k * 32);
         }
       }
       if (ok1) {
@@ -8983,7 +8983,7 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
               na[k] = dgFuseLdAct(act1 + 64 + k * 32, aPol);
-              ng[k] = dgFuseLdGate<GR8>(gate1 + 64 + k * 32, gate8_1 + 64 + k * 32);
+              ng[k] = dgFuseLdGate<GR8>(gate1, gate8_1, 64u + (size_t)k * 32);
             }
           }
 #pragma unroll

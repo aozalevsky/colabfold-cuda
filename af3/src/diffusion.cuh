@@ -727,8 +727,9 @@ inline bool gaa8aW32Short(int period) {
   static const bool on = !(getenv("AF3_GAA_8A_W32_SHORT") && !atoi(getenv("AF3_GAA_8A_W32_SHORT")));
   return on && fp8TriHopper() && diffActBf16On() && period <= 2 * tri90::smCount();
 }
-inline bool actBf16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual) {
-  if (!diffActBf16On() || tok || noResidual || !DT_DEFER_LAST || ADA_RAW) return false;
+inline bool actBf16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual,
+                            bool deferLast = DT_DEFER_LAST) {
+  if (!diffActBf16On() || tok || noResidual || !deferLast || ADA_RAW) return false;
   if (C != 768 || krows != 5 * n || n < actBf16MinN() || n > 65535 || (ldr & 3) || (ldn & 3)) return false;
   if (!hopperKernels() || tri90::smCount() < 114) return false;
   static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
@@ -761,15 +762,35 @@ inline bool actF16On() {
   static const bool on = !(getenv("AF3_GAA_ACT16") && !atoi(getenv("AF3_GAA_ACT16")));
   return on;
 }
-inline bool actF16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual) {
+inline bool actF16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual,
+                           bool deferLast = DT_DEFER_LAST) {
   if (!actF16On() || !lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (!actBf16Eligible(n, krows, C, ldr, ldn, tok, noResidual)) return false;
+  if (!actBf16Eligible(n, krows, C, ldr, ldn, tok, noResidual, deferLast)) return false;
   if ((ldr & 7) || (ldn & 7) || !gaaBf16V8On()) return false;
   static const bool gaaA2Env = !(getenv("AF3_GAA_A2") && !atoi(getenv("AF3_GAA_A2")));
   if (!gaaA2Env) return false;
   static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
   const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((n >= gaaW32MidN() && n > 2 * tri90::smCount()) || (fp8TriHopper() ? gaa8aW32Short(n) : gaa16aW32Short(n)));
   return gaaW32;
+}
+inline bool dec16On();
+// Shared consumer-side eligibility for 1-byte DT_PRE_GR8 / DT_PRE_GN8 (full-N precompute, ToMA packed, and runtime guard).
+inline bool preG8ConsumerEligible(int n, int ns, int C, int Wd, int nblocks, size_t ldr, size_t ldn,
+                                  bool tok, bool noResidual, bool deferLast) {
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  if (ns != 5 || nblocks <= 0 || nblocks > 24 || Wd != 768) return false;
+  if (!fp8TriHopper() || fl90::PV_TRUNK_REDONE) return false;
+  if (!actF16Eligible(n, n * ns, C, ldr, ldn, tok, noResidual, deferLast)) return false;
+  static const bool up8On = !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+  static const bool down8On = !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+  static const bool out8On = !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
+  static const bool qkvg8Ok = !getenv("AF3_QKVG8") || atoi(getenv("AF3_QKVG8")) == 6;
+  static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;
+  return up8On && down8On && out8On && qkvg8Ok && n * ns >= qkvg8Min;
+#else
+  (void)n; (void)ns; (void)C; (void)Wd; (void)nblocks; (void)ldr; (void)ldn; (void)tok; (void)noResidual; (void)deferLast;
+  return false;
+#endif
 }
 __global__ void f32ToF16ScaleK(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
   const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
@@ -940,7 +961,15 @@ __global__ void tomaTraceStepK(const int* __restrict__ dStepIdx, int sHost,
   const int s = dStepIdx ? dStepIdx[0] : sHost;
   if (s >= 0 && s < maxSteps) { dTraceMode[s] = modeId; dTraceNm[s] = nmVal; }
 }
+__global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restrict__ srcNoise,
+                             float4* __restrict__ dstSingle, const float4* __restrict__ srcSingle, size_t nSingle4,
+                             float4* __restrict__ dstSnProj, const float4* __restrict__ srcSnProj, size_t nSnProj4,
+                             unsigned long long offN, unsigned long long offR);
 inline void dtCondOffZero() {
+  if (capturingNow()) {
+    stepPreCopyK<<<1, 1, 0, STREAM>>>(nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, 0, 0ull, 0ull);
+    return;
+  }
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
 }
@@ -3522,6 +3551,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                    int lds, TO* out, int rows, int C, int period, bool noRes = false,
                    const TI* scale2 = nullptr, const TI* shift2 = nullptr, TO* out2 = nullptr,
                    const TI* y2 = nullptr, const TI* gate2 = nullptr) {
+  auto assertNoG8 = [](const char* where) {
+    if (ADALN_GR8 || ADALN_GN8) {
+      fprintf(stderr, "gatedAddAdaLn: GR8=%d GN8=%d unsupported path (%s)\n", ADALN_GR8, ADALN_GN8, where);
+      lfExit(1);
+    }
+  };
   if (C % 128 == 0 && C / 4 <= 1024 && ldg % 4 == 0 && lds % 4 == 0) {
     auto launch = [&](auto rawTag) {
       constexpr bool R = decltype(rawTag)::value;
@@ -3540,6 +3575,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 16 * tri90::smCount());
               static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;   // (bit 0: the e4m3 form - +1.4 ms 8-bit on a GH200, off; bit 1: the f16 - -0.95)
               if ((gaaTok & 1) && preCond && preAct) {
+                assertNoG8("gaaTok");
                 pdlLaunch(gatedAddAdaLnTokK<R, true>, dim3(period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8);
                 return;
               }
@@ -3630,6 +3666,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                 else gatedAddAdaLnW32K<R, 1, true, true><<<(unsigned)period, 160, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (const half*)nullptr);
                 return;
               }
+              assertNoG8("non-W32");
               if (gaa480 > 0 && preCond) {
                 if (gaa480 >= 2) {
                   auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, true, true> : gatedAddAdaLnBundledK<R, 2, true, true, false>;
@@ -3670,6 +3707,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                   scale2, shift2, out2, y2, gate2, ADALN_E8, aProp);
               return;
             }
+            assertNoG8("non-sampleGrid");
             if (adalnS8 && ADALN_E8B == 0.f && !ADALN_X8 && gaaW32NsOk((size_t)rows, period, y != nullptr, noRes, out2 != nullptr, y2 != nullptr)) {   // (#855b)
               static const int gaaL2n = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
               using AN = cuda::access_property;
@@ -3682,6 +3720,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6, true>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8);
               else gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); } return;
           }
+          assertNoG8("non-E8");
           if (ADALN_E8B > 0.f && out2) { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6, false, true>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B);
             else gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
@@ -3831,16 +3870,18 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             return;
           }
         }
+        assertNoG8("vec");
         if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
         else gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
-      } else if (C == 384) { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 3>, dim3(rows), dim3(96), 0, act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
+      } else if (C == 384) { assertNoG8("C==384"); if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 3>, dim3(rows), dim3(96), 0, act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
         else gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2); }
-      else { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 0>, dim3(rows), dim3(C / 4), 0, act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
+      else { assertNoG8("C!=768"); if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 0>, dim3(rows), dim3(C / 4), 0, act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
         else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2); }
     };
     if (ADA_RAW) launch(std::true_type{});
     else launch(std::false_type{});
   } else if constexpr (std::is_same_v<TI, float>) {
+    assertNoG8("f32");
     if (ADA_RAW) gatedAddAdaLnK<TO, true><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
     else gatedAddAdaLnK<TO><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
   } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
@@ -4717,7 +4758,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const int held = tok ? sh::DROWS : n;              // this rank's real rows
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
   bool preG = false;
-  if constexpr (std::is_same_v<T, half>) preG = DT_PRE_ON && (DT_PRE_GN || DT_PRE_GN8) && !tok;
+  if constexpr (std::is_same_v<T, half>) {
+    preG = DT_PRE_ON && (DT_PRE_GN || DT_PRE_GN8) && !tok;
+    if (preG && (DT_PRE_GR8 || DT_PRE_GN8)) {
+      const bool needTapRt = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+      const bool deferOk = (DT_PHASE == 1)
+          ? (DIFF_HALF && !needTapRt && !tok && (int)M.meta("diffusion.perTokenChannels") == 768 && dec16On())
+          : DT_DEFER_LAST;
+      if (!preG8ConsumerEligible(n, NS, C, Wd, tc.nblocks, ldr, ldn, tok, M.flag(Tn + ".noResidual"), deferOk)) {
+        preG = false;
+        if (DT_PHASE != 2) dtCondOffZero();
+      }
+    }
+  }
   const int sN = std::max(n, DT_SCRATCH_N);
   const size_t sRows = (size_t)sN * NS;
   const size_t sProws = std::is_same_v<T, half> ? padRows16(sRows) : sRows;
@@ -6584,6 +6637,8 @@ struct DiffusionFold {
   bool preNorm16Safe = false, preRaw16Safe = false;
   int preGr8Mode = 0, preGn8Mode = 0;
   const float* preShiftSc = nullptr;
+  const half* preShiftInvSc = nullptr;
+  bool preShiftRt = false;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -7044,6 +7099,8 @@ struct ParamsS8 {
   const float* rowSc;
   const float* wSc;
   const half* bias;
+  const float* shiftSc;
+  const half* shiftInvSc;
   int M, N;
 };
 struct ParamsS8U8 {
@@ -7351,6 +7408,9 @@ __global__ void __launch_bounds__(384, 1) preWn8_n256K_u8(const __grid_constant_
 }
 
 // N-stationary persistent m64n256k32.s32.s8.s8 WGMMA GEMM (K=384, N%256==0) with SWIZZLE_128B TMA store.
+// When SHIFT_RT=true (AF3_PRE_G8_SHIFT_RT=1 diagnostic), shift tiles ((nt%6)>=3) apply the exact G8=3
+// Cauchy-Schwarz E4M3 round-trip before the FP16 store while scale tiles ((nt%6)<3) stay exact FP16.
+template <bool SHIFT_RT = false>
 __global__ void __launch_bounds__(384, 1) preWn8_n256K(const __grid_constant__ ParamsS8 p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NST_A = 3;
@@ -7363,7 +7423,8 @@ __global__ void __launch_bounds__(384, 1) preWn8_n256K(const __grid_constant__ P
   uint8_t* sOut = sA + NST_A * AB;                      // 64 KiB
   float* sWsc = reinterpret_cast<float*>(sOut + 4 * OB); // 1024 B
   float* sBias = sWsc + 256;                             // 1024 B
-  uint64_t* bFull = reinterpret_cast<uint64_t*>(sBias + 256);
+  half* sInvSc = reinterpret_cast<half*>(sBias + 256);   //  512 B (SHIFT_RT only)
+  uint64_t* bFull = reinterpret_cast<uint64_t*>(sBias + 256 + (SHIFT_RT ? 128 : 0));
   uint64_t* bEmpty = bFull + 1;
   uint64_t* aFull = bEmpty + 1;
   uint64_t* aEmpty = aFull + NST_A;
@@ -7423,8 +7484,22 @@ __global__ void __launch_bounds__(384, 1) preWn8_n256K(const __grid_constant__ P
     const int mBeg = (nt == ntBeg) ? (tBeg % mTiles) : 0;
     const int mEnd = (nt == ntEnd) ? (((tEnd - 1) % mTiles) + 1) : mTiles;
     const int n0 = nt * 256;
-    sBias[ltid] = __half2float(p.bias[n0 + ltid]);
-    sWsc[ltid]  = p.wSc[n0 + ltid];
+    const bool isShift = SHIFT_RT && ((nt % 6) >= 3);
+    if constexpr (SHIFT_RT) {
+      float bVal = __half2float(p.bias[n0 + ltid]);
+      float wVal = p.wSc[n0 + ltid];
+      if (isShift) {
+        const float sc = p.shiftSc[n0 + ltid];
+        bVal *= sc;
+        wVal *= sc;
+        sInvSc[ltid] = p.shiftInvSc[n0 + ltid];
+      }
+      sBias[ltid] = bVal;
+      sWsc[ltid]  = wVal;
+    } else {
+      sBias[ltid] = __half2float(p.bias[n0 + ltid]);
+      sWsc[ltid]  = p.wSc[n0 + ltid];
+    }
     barWait(bFull, wIter & 1);
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
 
@@ -7471,8 +7546,30 @@ __global__ void __launch_bounds__(384, 1) preWn8_n256K(const __grid_constant__ P
           const float2 bs = *reinterpret_cast<const float2*>(sBias + j * 8 + tig * 2);
           const float2 ws = *reinterpret_cast<const float2*>(sWsc  + j * 8 + tig * 2);
           const int swc = ((jj & 7) ^ g) * 4 + tig;
-          const half2 h0 = __floats2half2_rn(fmaf((float)iacc[4*j+0], rsc0*ws.x, bs.x), fmaf((float)iacc[4*j+1], rsc0*ws.y, bs.y));
-          const half2 h1 = __floats2half2_rn(fmaf((float)iacc[4*j+2], rsc1*ws.x, bs.x), fmaf((float)iacc[4*j+3], rsc1*ws.y, bs.y));
+          half2 h0, h1;
+          if constexpr (SHIFT_RT) {
+            if (isShift) {
+              const float v00 = fmaf((float)iacc[4*j+0], rsc0*ws.x, bs.x);
+              const float v01 = fmaf((float)iacc[4*j+1], rsc0*ws.y, bs.y);
+              const float v10 = fmaf((float)iacc[4*j+2], rsc1*ws.x, bs.x);
+              const float v11 = fmaf((float)iacc[4*j+3], rsc1*ws.y, bs.y);
+              uint16_t e0, e1;
+              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e0) : "f"(v01), "f"(v00));
+              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e1) : "f"(v11), "f"(v10));
+              uint32_t d0, d1;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(d0) : "h"(e0));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(d1) : "h"(e1));
+              const half2 is2 = *reinterpret_cast<const half2*>(sInvSc + j * 8 + tig * 2);
+              h0 = __hmul2(*reinterpret_cast<const half2*>(&d0), is2);
+              h1 = __hmul2(*reinterpret_cast<const half2*>(&d1), is2);
+            } else {
+              h0 = __floats2half2_rn(fmaf((float)iacc[4*j+0], rsc0*ws.x, bs.x), fmaf((float)iacc[4*j+1], rsc0*ws.y, bs.y));
+              h1 = __floats2half2_rn(fmaf((float)iacc[4*j+2], rsc1*ws.x, bs.x), fmaf((float)iacc[4*j+3], rsc1*ws.y, bs.y));
+            }
+          } else {
+            h0 = __floats2half2_rn(fmaf((float)iacc[4*j+0], rsc0*ws.x, bs.x), fmaf((float)iacc[4*j+1], rsc0*ws.y, bs.y));
+            h1 = __floats2half2_rn(fmaf((float)iacc[4*j+2], rsc1*ws.x, bs.x), fmaf((float)iacc[4*j+3], rsc1*ws.y, bs.y));
+          }
           if (jj < 8) { o0L[swc] = h0; o1L[swc] = h1; } else { o0R[swc] = h0; o1R[swc] = h1; }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -7558,27 +7655,30 @@ inline void makeMap2D(CUtensorMap* m, const void* ptr, int rows, int cols, int b
   if (r != CUDA_SUCCESS) { fprintf(stderr, "prewn8: cuTensorMapEncodeTiled err %d\n", (int)r); lfExit(1); }
 }
 
-inline void ensureAttr() {
+inline void ensureAttr(bool shiftRt = false) {
   constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
   constexpr size_t SMEM_N256  = 3 * 256 * 128 + 3 * 128 * 128 + 4 * 64 * 128 * 2 + 3072;
-  static LF_TLS bool aPack = false, aGemm = false;
+  static LF_TLS bool aPack = false, aGemm = false, aGemmRt = false;
   if (!aPack) { smemAttrNamed(preWn8PackWK, SMEM_PACKW, "prewn8::preWn8PackWK"); aPack = true; }
-  if (!aGemm) { smemAttrNamed(preWn8_n256K, SMEM_N256,  "prewn8::preWn8_n256K"); aGemm = true; }
+  if (!shiftRt && !aGemm) { smemAttrNamed(preWn8_n256K<false>, SMEM_N256, "prewn8::preWn8_n256K<false>"); aGemm = true; }
+  if (shiftRt && !aGemmRt) { smemAttrNamed(preWn8_n256K<true>, SMEM_N256, "prewn8::preWn8_n256K<true>"); aGemmRt = true; }
 }
 
 inline void gemm(const int8_t* X8, const float* rowSc, const int8_t* W8, const float* wSc,
-                 const half* bias, half* D, int M, int N, bool planOnly = false) {
+                 const half* bias, half* D, int M, int N, bool planOnly = false,
+                 const float* shiftSc = nullptr, const half* shiftInvSc = nullptr, bool shiftRt = false) {
   constexpr size_t SMEM_N256 = 3 * 256 * 128 + 3 * 128 * 128 + 4 * 64 * 128 * 2 + 3072;
-  ensureAttr();
+  ensureAttr(shiftRt);
   if (planOnly || M <= 0 || N <= 0) return;
   ParamsS8 p{};
   makeMap2D(&p.tmA, X8, M, 384, 64, 128, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
   makeMap2D(&p.tmB, W8, N, 384, 128, 128, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
   makeMap2D(&p.tmD, D,  M, N,   64, 64,  CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2);
-  p.rowSc = rowSc; p.wSc = wSc; p.bias = bias; p.M = M; p.N = N;
+  p.rowSc = rowSc; p.wSc = wSc; p.bias = bias; p.shiftSc = shiftSc; p.shiftInvSc = shiftInvSc; p.M = M; p.N = N;
   const int totalMT = (N >> 8) * ((M + 127) / 128);
   const int grid = std::min(smCount(), std::max(1, totalMT));
-  preWn8_n256K<<<(unsigned)grid, 384, SMEM_N256, STREAM>>>(p);
+  if (shiftRt) preWn8_n256K<true><<<(unsigned)grid, 384, SMEM_N256, STREAM>>>(p);
+  else         preWn8_n256K<false><<<(unsigned)grid, 384, SMEM_N256, STREAM>>>(p);
 }
 inline void ensureAttrU8(int gn8Mode) {
   constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
@@ -7888,7 +7988,7 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
                      DT_PRE_GN8 + r0 * f.preLdn, r, f.preLdn, f.preGn8Mode, planOnly);
     else if (f.preWn8)
       prewn8::gemm(f.preCn8Win + r0 * Cc, f.preCn8ScWin + r0, f.preWn8, f.preWn8Sc, f.preBn,
-                   DT_PRE_GN + r0 * f.preLdn, r, f.preLdn, planOnly);
+                   DT_PRE_GN + r0 * f.preLdn, r, f.preLdn, planOnly, f.preShiftSc, f.preShiftInvSc, f.preShiftRt);
     else
 #endif
     preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, r, f.preCc, false,
@@ -8091,7 +8191,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
-  f.preG = false; f.preWin = 0; f.preGr8Mode = 0; f.preGn8Mode = 0; f.preShiftSc = nullptr;
+  f.preG = false; f.preWin = 0; f.preGr8Mode = 0; f.preGn8Mode = 0; f.preShiftSc = nullptr; f.preShiftInvSc = nullptr; f.preShiftRt = false;
   f.preTomaSteps = 0; f.preTomaNm = 0; f.preTomaBaseRow = 0;
   DT_PRE_GN = DT_PRE_GR = nullptr; DT_PRE_GR8 = nullptr; DT_PRE_GR8_MODE = 0;
   DT_PRE_GN8 = nullptr; DT_PRE_GN8_MODE = 0; DT_PRE_SHINVSC = nullptr;
@@ -8131,29 +8231,24 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     static const int wn8Env = getenv("AF3_PRE_G_WN8") ? atoi(getenv("AF3_PRE_G_WN8")) : 1;
     static const int preG8Env = getenv("AF3_PRE_G8") ? atoi(getenv("AF3_PRE_G8")) : 0;
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    const int Wd = (int)M.meta(Tn + ".heads") * (int)M.meta(Tn + ".dimension");
+    const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+    const bool dec16Pre = DIFF_HALF && !needTap && perToken == 768 && dec16On();
+    const bool noResidualPre = M.flag(Tn + ".noResidual");
     const bool wantWn8 = ltForm && wn8Env > 0 && useRaw8 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
                          && hopperKernels() && Cc == 384 && (ldn & 255) == 0;
-    const bool wantGr8 = preG8Env > 0 && ltForm && useRaw8 && af3OrOb0Pre && lfmath::allowApprox2()
-                         && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE
-                         && hopperKernels() && Cc == 384 && (ldr & 255) == 0 && C == 768 && NS == 5 && dec16On()
-                         && !M.flag(Tn + ".noResidual") && tc.nblocks <= 24
-                         && n >= actBf16MinN() && n <= 65535 && (ldr & 7) == 0 && (ldn & 7) == 0
-                         && diffActBf16On() && actF16On() && gaaBf16V8On() && tri90::smCount() >= 114
-                         && !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")))
-                         && !(getenv("AF3_ADALN_S8") && !atoi(getenv("AF3_ADALN_S8")))
-                         && !(getenv("AF3_GAA_A2") && !atoi(getenv("AF3_GAA_A2")))
-                         && !(getenv("AF3_GAA_TOK") && atoi(getenv("AF3_GAA_TOK")))
-                         && !(getenv("AF3_CTLN") && atoi(getenv("AF3_CTLN")))
-                         && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")))
-                         && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))
-                         && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")))
-                         && (!getenv("AF3_QKVG8") || atoi(getenv("AF3_QKVG8")) == 6)
-                         && (!getenv("AF3_QKVG8_MIN") || 5 * n >= atoi(getenv("AF3_QKVG8_MIN")));
+    const bool wantGr8 = preG8Env > 0 && ltForm && useRaw8 && af3OrOb0Pre
+                         && Cc == 384 && (ldr & 255) == 0
+                         && !hasW(Tn + ".superBlocks.0.blocks.0.queryLayerNormScale")
+                         && preG8ConsumerEligible(n, NS, C, Wd, tc.nblocks, ldr, ldn, false, noResidualPre, dec16Pre);
+    static const int shiftRtEnv = getenv("AF3_PRE_G8_SHIFT_RT") ? atoi(getenv("AF3_PRE_G8_SHIFT_RT")) : 0;
     const bool wantGn8 = (preG8Env >= 3) && wantGr8 && wantWn8;
+    const bool wantShiftRt = (shiftRtEnv > 0) && !wantGn8 && wantWn8 && C == 768;
 #else
     const bool wantWn8 = false;
     const bool wantGr8 = false;
     const bool wantGn8 = false;
+    const bool wantShiftRt = false;
 #endif
     const size_t wn8BaseBytes = wantWn8 ? ((size_t)ldn * ((size_t)Cc + 4) + gTotalRows * ((size_t)Cc + 4)) : 0;
     const size_t gnElemBytes = wantGn8 ? 1u : 2u;
@@ -8174,6 +8269,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     }
     const size_t gRows = win ? (size_t)win * n : gTotalRows;
     if (take) {
+      bool fallbackDecline = false;
       if (!wantGn8) DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       if (wantGr8) {
         DT_PRE_GR = nullptr;
@@ -8239,7 +8335,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
           if (wantWn8) {
             const int wantGn8Mode = wantGn8 ? ((preG8Env == 4) ? 2 : 1) : 0;
-            const auto wMax = prewn8::getWChanMax(wn, bn, ldn, wantGn8Mode == 1);
+            const auto wMax = prewn8::getWChanMax(wn, bn, ldn, (wantGn8Mode == 1) || wantShiftRt);
             if (!wMax.bad) {
               uint32_t* dXMaxBits = scratch<uint32_t>("pre.wn8XMax", 385);
               CK(cudaMemsetAsync(dXMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
@@ -8258,7 +8354,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                   f.preGn8Mode = wantGn8Mode;
                   f.preShiftSc = (wantGn8Mode == 1) ? wMax.dShiftSc : nullptr;
                 } else {
-                  prewn8::ensureAttr();
+                  f.preShiftRt = wantShiftRt;
+                  f.preShiftSc = wantShiftRt ? wMax.dShiftSc : nullptr;
+                  f.preShiftInvSc = wantShiftRt ? wMax.dShiftInvSc : nullptr;
+                  prewn8::ensureAttr(wantShiftRt);
                 }
                 float* dGauge = scratch<float>("pre.wn8Gauge", 768);
                 float* dInvG = dGauge + 384;
@@ -8273,7 +8372,32 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                 prewn8::preWn8PackXK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, gTotalRows);
               }
             }
-            if (wantGn8 && !useWn8) DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
+            if (wantGn8 && !useWn8) {
+              // Budget charged 1 B/elem for GN8; recheck room before allocating 2 B/elem FP16 fallback.
+              const char* levName = win ? "diff.preGWin" : "diff.preG";
+              const size_t needF16N = gRows * (size_t)ldn * sizeof(half) + (win ? gRows * (size_t)Cc * 3u : 0u);
+              const bool hasRoom = win
+                ? roomFor(needF16N + othersReserved(levName), { "pre.gN", "pre.cond8Win", "pre.cnWin" })
+                : roomFor(needF16N + othersReserved(levName), { "pre.gN" });
+              if (!hasRoom) {
+                fallbackDecline = true;
+                auto& lv = LEVERS[levName];
+                lv.taken = false; lv.reserved = 0; lv.held.clear();
+                if (mg::WORLD == 1 && sh::DLO < 0)
+                  releaseScratchStream({ "pre.gN8", "pre.gR8", "pre.gR", "pre.cn", "pre.cond8", "pre.rawMax", "pre.wn8XMax" });
+                else
+                  releaseScratch({ "pre.gN8", "pre.gR8", "pre.gR", "pre.cn", "pre.cond8", "pre.rawMax", "pre.wn8XMax" });
+                DT_PRE_GN = DT_PRE_GR = nullptr; DT_PRE_GR8 = nullptr; DT_PRE_GR8_MODE = 0;
+                DT_PRE_GN8 = nullptr; DT_PRE_GN8_MODE = 0; DT_PRE_SHINVSC = nullptr;
+                f.preGr8Mode = 0; f.preGn8Mode = 0; f.preShiftSc = nullptr; f.preShiftInvSc = nullptr; f.preShiftRt = false;
+                if (proc().mem || getenv("AF3_PRE_G8_DBG"))
+                  fprintf(stderr, "preG8: WN8 rejected (wBad=%d), FP16 fallback %.3f GB over budget -> declining precompute\n",
+                          (int)wMax.bad, needF16N / 1e9);
+              } else {
+                LEVERS[levName].reserved += gRows * (size_t)ldn;
+                DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
+              }
+            }
             if (getenv("AF3_PRE_G_WN8_DBG")) {
               fprintf(stderr, "preWn8: use=%d rows=%zu ldn=%d win=%d wBad=%d\n", (int)useWn8, gTotalRows, ldn, win, (int)wMax.bad);
               if (useWn8 && atoi(getenv("AF3_PRE_G_WN8_DBG")) >= 2) {
@@ -8294,53 +8418,56 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             }
           }
 #endif
-          if (!useWn8 && wantF16Pre) {
-            if (wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
-            if (!wnB.bad) {
-              uint32_t hNB = 0;
-              CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-              CK(cudaStreamSynchronize(STREAM));
-              const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
-              float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
-              norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
-              if (getenv("AF3_PRE_G_F16_DBG"))
-                fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+          if (!fallbackDecline) {
+            if (!useWn8 && wantF16Pre) {
+              if (wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
+              if (!wnB.bad) {
+                uint32_t hNB = 0;
+                CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+                CK(cudaStreamSynchronize(STREAM));
+                const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
+                float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
+                norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+                if (getenv("AF3_PRE_G_F16_DBG"))
+                  fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+              }
             }
-          }
-          if (win) {
-            f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
-            f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
-            if (useWn8) {
-              f.preWn8 = wn8; f.preWn8Sc = wn8Sc; f.preCn8 = cn8; f.preCn8Sc = cn8Sc;
-              f.preCn8Win = scratch<int8_t>("pre.cn8Win", gRows * Cc);
-              f.preCn8ScWin = scratch<float>("pre.cn8ScWin", gRows);
+            if (win) {
+              f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
+              f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
+              if (useWn8) {
+                f.preWn8 = wn8; f.preWn8Sc = wn8Sc; f.preCn8 = cn8; f.preCn8Sc = cn8Sc;
+                f.preCn8Win = scratch<int8_t>("pre.cn8Win", gRows * Cc);
+                f.preCn8ScWin = scratch<float>("pre.cn8ScWin", gRows);
+              }
             }
-          }
-          static const bool preG8Single = !(getenv("AF3_PRE_G8_SINGLE") && !atoi(getenv("AF3_PRE_G8_SINGLE")));
-          const size_t stepN = (useWn8 && f.preGn8Mode > 0 && preG8Single) ? gTotalRows : perN;
-          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += stepN) {
-            const size_t r = std::min(stepN, gTotalRows - r0);
+            static const bool preG8Single = !(getenv("AF3_PRE_G8_SINGLE") && !atoi(getenv("AF3_PRE_G8_SINGLE")));
+            const size_t stepN = (useWn8 && f.preGn8Mode > 0 && preG8Single) ? gTotalRows : perN;
+            for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += stepN) {
+              const size_t r = std::min(stepN, gTotalRows - r0);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
-            if (useWn8 && f.preGn8Mode > 0)
-              prewn8::gemmU8(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, f.preShiftSc, DT_PRE_GN8 + r0 * ldn, (int)r, ldn, f.preGn8Mode, false);
-            else if (useWn8)
-              prewn8::gemm(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, DT_PRE_GN + r0 * ldn, (int)r, ldn, false);
-            else
+              if (useWn8 && f.preGn8Mode > 0)
+                prewn8::gemmU8(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, f.preShiftSc, DT_PRE_GN8 + r0 * ldn, (int)r, ldn, f.preGn8Mode, false);
+              else if (useWn8)
+                prewn8::gemm(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, DT_PRE_GN + r0 * ldn, (int)r, ldn, false,
+                             f.preShiftSc, f.preShiftInvSc, f.preShiftRt);
+              else
 #endif
-            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
-          }
-          const size_t stepR = (wantGr8 && preG8Single) ? gTotalRows : perR;
-          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += stepR) {
-            const size_t r = std::min(stepR, gTotalRows - r0);
+              preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
+            }
+            const size_t stepR = (wantGr8 && preG8Single) ? gTotalRows : perR;
+            for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += stepR) {
+              const size_t r = std::min(stepR, gTotalRows - r0);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
-            if (wantGr8) prewr8::gemm(cond8 + r0 * Cc, pw.w, pw.dInvSc, dInvScX, br, DT_PRE_GR8 + r0 * ldr, (int)r, ldr, DT_PRE_GR8_MODE, false);
-            else
+              if (wantGr8) prewr8::gemm(cond8 + r0 * Cc, pw.w, pw.dInvSc, dInvScX, br, DT_PRE_GR8 + r0 * ldr, (int)r, ldr, DT_PRE_GR8_MODE, false);
+              else
 #endif
-            preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
+              preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
+            }
+            if (getenv("AF3_PRE_G8_DBG"))
+              fprintf(stderr, "preG8: wantR=%d modeR=%d wantN=%d modeN=%d shiftRt=%d rows=%zu gTotalRows=%zu tomaSteps=%d tomaNm=%d tomaBaseRow=%zu ldn=%d ldr=%d win=%d\n",
+                      (int)wantGr8, DT_PRE_GR8_MODE, (int)wantGn8, DT_PRE_GN8_MODE, (int)f.preShiftRt, rows, gTotalRows, tomaSteps, tomaNm, tomaBaseRow, ldn, ldr, win);
           }
-          if (getenv("AF3_PRE_G8_DBG"))
-            fprintf(stderr, "preG8: wantR=%d modeR=%d wantN=%d modeN=%d rows=%zu gTotalRows=%zu tomaSteps=%d tomaNm=%d tomaBaseRow=%zu ldn=%d ldr=%d win=%d\n",
-                    (int)wantGr8, DT_PRE_GR8_MODE, (int)wantGn8, DT_PRE_GN8_MODE, rows, gTotalRows, tomaSteps, tomaNm, tomaBaseRow, ldn, ldr, win);
         } else {
           half* condT = scratch<half>("pre.condT", gTotalRows * Cc);
           if (wantF16Pre) {
@@ -8374,22 +8501,24 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false, nullptr, nullptr, false, !raw16Safe);
           }
         }
-        f.preNorm16Safe = norm16Safe; f.preRaw16Safe = raw16Safe;
-        if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
-        if (win) {
-          f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
-          f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
-          f.preCn = useWn8 ? nullptr : cn;
-          f.preCnWin = useWn8 ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
-          // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
-          // count's first products of the process run eagerly once)
-          static LF_TLS std::set<std::tuple<int, int, int, int, bool, int, int>> ranEager;      // (rows, the two widths, K, e4m3, nMode, rMode)
-          const int f16n = useWn8 ? (2 + f.preGn8Mode) : ((f.preNorm16Safe && preGF16Active()) ? 1 : 0);
-          const int f16r = f.preGr8Mode > 0 ? (2 + f.preGr8Mode) : ((!f.preCond8 && f.preRaw16Safe && preGF16Active()) ? 1 : 0);
-          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win }) {
-            preGFill(f, nullptr, std::max(1, f.preTomaSteps), lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, false);
-            if (packToma)
-              preGFill(f, nullptr, 0, lv, !ranEager.insert({ lv * tomaNm, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, true);
+        if (!fallbackDecline) {
+          f.preNorm16Safe = norm16Safe; f.preRaw16Safe = raw16Safe;
+          if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
+          if (win) {
+            f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
+            f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
+            f.preCn = useWn8 ? nullptr : cn;
+            f.preCnWin = useWn8 ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
+            // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
+            // count's first products of the process run eagerly once)
+            static LF_TLS std::set<std::tuple<int, int, int, int, bool, int, int>> ranEager;      // (rows, the two widths, K, e4m3, nMode, rMode)
+            const int f16n = useWn8 ? (f.preShiftRt ? 5 : (2 + f.preGn8Mode)) : ((f.preNorm16Safe && preGF16Active()) ? 1 : 0);
+            const int f16r = f.preGr8Mode > 0 ? (2 + f.preGr8Mode) : ((!f.preCond8 && f.preRaw16Safe && preGF16Active()) ? 1 : 0);
+            for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win }) {
+              preGFill(f, nullptr, std::max(1, f.preTomaSteps), lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, false);
+              if (packToma)
+                preGFill(f, nullptr, 0, lv, !ranEager.insert({ lv * tomaNm, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, true);
+            }
           }
         }
       } else {
@@ -8407,7 +8536,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         }
         if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
       }
-      f.preG = true; f.preLdn = ldn; f.preLdr = ldr;
+      if (!fallbackDecline) { f.preG = true; f.preLdn = ldn; f.preLdr = ldr; }
     }
     if (packToma) {
       if (mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "pre.singleToma" });
@@ -8565,11 +8694,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
       tomaMergeAct768K<false, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, nullptr, f.toma.d_m0, f.toma.d_m1, n, nm);
     const float* condM = cond.single;
     const bool savedPre = DT_PRE_ON;
-    const bool tomaG8Ok = (!DT_PRE_GR8 && !DT_PRE_GN8) || (mF16 && (!getenv("AF3_QKVG8_MIN") || (int)rowsM >= atoi(getenv("AF3_QKVG8_MIN"))));
+    const bool tomaG8Ok = (!DT_PRE_GR8 && !DT_PRE_GN8)
+                          || preG8ConsumerEligible(nm, NS, 768, 768, TCACHE.nblocks, ldrT, ldnT, false, false, dec16);
     const bool usePackedPre = savedPre && (DT_PRE_GN || DT_PRE_GN8) && f.preTomaSteps > 0 && tomaG8Ok;
     if (getenv("AF3_PRE_G8_DBG")) {
       static LF_TLS bool loggedToma = false;
-      if (!loggedToma) {
+      if (f.usePre && !loggedToma) {
         fprintf(stderr, "preG8-toma: usePackedPre=%d tomaG8Ok=%d mF16=%d nm=%d preGn8=%d preGr8=%d preTomaSteps=%d\n",
                 (int)usePackedPre, (int)tomaG8Ok, (int)mF16, nm, DT_PRE_GN8_MODE, DT_PRE_GR8_MODE, f.preTomaSteps);
         loggedToma = true;
@@ -8625,38 +8755,40 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     if (tomaRun) {
       const dim3 gridU((unsigned)NS, (unsigned)((n + 7) / 8));
       if (lr.pending) {
-        if (lr.act16) {
-          auto launchTomaLn = [&](auto grTag) {
-            constexpr int GR8 = decltype(grTag)::value;
+        auto launchTomaLn = [&](auto grTag) {
+          constexpr int GR8 = decltype(grTag)::value;
+          if (lr.act16) {
             auto kln = lr.actF16 ? tomaUnmergeAddLnHalf768K<true, true, true, GR8> : tomaUnmergeAddLnHalf768K<true, true, false, GR8>;
             kln<<<gridU, 256, 0, STREAM>>>(act, reinterpret_cast<const float*>(lr.act16), tomaActM0, f.toma.d_tok2m,
                 lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-          };
-          if (lr.gr8Mode == 1)      launchTomaLn(std::integral_constant<int, 1>{});
-          else if (lr.gr8Mode == 2) launchTomaLn(std::integral_constant<int, 2>{});
-          else                      launchTomaLn(std::integral_constant<int, 0>{});
-        } else {
-          tomaUnmergeAddLnHalf768K<true, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
-              lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-        }
+          } else {
+            tomaUnmergeAddLnHalf768K<true, false, false, GR8><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
+                lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+          }
+        };
+        if (lr.gr8Mode == 1)      launchTomaLn(std::integral_constant<int, 1>{});
+        else if (lr.gr8Mode == 2) launchTomaLn(std::integral_constant<int, 2>{});
+        else                      launchTomaLn(std::integral_constant<int, 0>{});
       } else {
         tomaUnmergeAddLnHalf768K<false, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
             nullptr, nullptr, 0, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
       }
     } else if (lr.pending) {
-      if (lr.act16) {
-        auto launchLn = [&](auto grTag) {
-          constexpr int GR8 = decltype(grTag)::value;
+      auto launchLn = [&](auto grTag) {
+        constexpr int GR8 = decltype(grTag)::value;
+        const dim3 gridLn((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8));
+        if (lr.act16) {
           auto kln = lr.actF16 ? addLnHalf768K<true, true, true, GR8> : addLnHalf768K<true, true, false, GR8>;
-          kln<<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
+          kln<<<gridLn, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
               W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-        };
-        if (lr.gr8Mode == 1)      launchLn(std::integral_constant<int, 1>{});
-        else if (lr.gr8Mode == 2) launchLn(std::integral_constant<int, 2>{});
-        else                      launchLn(std::integral_constant<int, 0>{});
-      }
-      else addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
-          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        } else {
+          addLnHalf768K<true, false, false, GR8><<<gridLn, 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+              W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        }
+      };
+      if (lr.gr8Mode == 1)      launchLn(std::integral_constant<int, 1>{});
+      else if (lr.gr8Mode == 2) launchLn(std::integral_constant<int, 2>{});
+      else                      launchLn(std::integral_constant<int, 0>{});
     }
     else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
         W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
