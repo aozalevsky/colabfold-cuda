@@ -10,12 +10,12 @@
 
 constexpr float SIGMA_DATA = 16.f;
 
-// --host-gap=<bits> (af3.cu), default 1 (bit 1 only; bits 2/4/8 opt-in); 0 is the order before. 1: the trunk's two end looks read once the diffusion's
+// --host-gap=<bits> (af3.cu), default 13 (bits 1, 4 and 8; bit 2 opt-in); 0 is the order before. 1: the trunk's two end looks read once the diffusion's
 // preparation is queued, the releases between them stream-ordered (AF3_PREP_STREAM_ALL's default), the contacts and the
 // atom tables on host pool workers; 2: the host pool's workers below the launching thread's priority; 4: the workers
 // that wait for the contacts' and the confidence heads' copies sleep on their events instead of polling; 8: the host
 // pool's workers started behind the diffusion
-inline LF_TLS int HOST_GAP = 1;
+inline LF_TLS int HOST_GAP = 13;
 
 // features2d = [trunk pair (Cz) | relative one-hot (139)] per pair; one-hot built in place
 // (pair rows p0 .. p0 + rows; out holds just those rows)
@@ -799,7 +799,7 @@ inline bool tomaIdentity() {
   return v;
 }
 inline bool tomaEnabled() {
-  if (!lfmath::allowApprox2() || !DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (!lfmath::allowToma() || !DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   static const int env = getenv("AF3_TOMA") ? atoi(getenv("AF3_TOMA")) : -1;
   if (env == 0) return false;
   if (tomaIdentity()) return true;
@@ -3805,18 +3805,20 @@ struct Bias8Pack24 {
   const half* in[24];
   uint8_t* out[24];
 };
-__device__ __forceinline__ uint8_t encodeBiasCode1Byte(float a) {
-  if (!(a < 62.f)) return 0xFFu;
-  if (a < 0.0009765625f) return 0x00u;
-  const uint32_t b = __float_as_uint(a);
-  uint32_t r = (b + 0x3FFFFu + ((b >> 19) & 1u)) & ~0x7FFFFu;
-  if (r > 0x42780000u) r = 0x42780000u;
-  return (uint8_t)((r - 0x3A800000u) >> 19);
+__device__ __forceinline__ uint16_t encodeBiasE4M3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a));
+  return r;
+#else
+  (void)a; (void)b; return 0u;
+#endif
 }
-// (#790) One warp per [h, i] row, 4 warps/CTA, registers-only two-pass (single HBM read, coalesced 16B uint4 writes).
-// Covers stride8 <= 1536 (3 chunks of 16 elements per lane).
+// Row-shifted OCP E4M3 8-bit pair bias for single-instruction F2FP.F16.E4M3.UNPACK_B decode in tok90.
+// Softmax-invariant row center c = mx - shift (default shift = 2.0: peak exact at +2.0, active [mx-4, mx] in [-2, +2],
+// tail saturates cleanly to -448.0 = 0xFE via satfinite, never emitting 0x7F/0xFF NaN).
 __global__ void __launch_bounds__(128, 4)
-encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
+encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf, float shift) {
   const int b = (int)blockIdx.y;
   const int row = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
   if (row >= 16 * n) return;
@@ -3860,23 +3862,28 @@ encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) 
   if (__any_sync(0xFFFFFFFFu, bad) || !(mx > -INFINITY)) {
     if (ovf && lane == 0) atomicExch(ovf, 1u);
   }
+  const float c = isfinite(mx - shift) ? (mx - shift) : mx;
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
     const int j0 = (k * 32 + lane) * 16;
     if (j0 < stride8) {
       const half* h0 = reinterpret_cast<const half*>(&lo[k]);
       const half* h1 = reinterpret_cast<const half*>(&hi[k]);
-      uint8_t u[16];
+      float v[16];
 #pragma unroll
-      for (int m = 0; m < 8; ++m)
-        u[m] = (j0 + m < n) ? encodeBiasCode1Byte(mx - __half2float(h0[m])) : 0xFFu;
+      for (int m = 0; m < 8; ++m) {
+        const float x = (j0 + m < n) ? (__half2float(h0[m]) - c) : -448.f;
+        v[m] = isfinite(x) ? x : -448.f;
+      }
 #pragma unroll
-      for (int m = 0; m < 8; ++m)
-        u[8 + m] = (j0 + 8 + m < n) ? encodeBiasCode1Byte(mx - __half2float(h1[m])) : 0xFFu;
-      const uint32_t w0 = (uint32_t)u[0] | ((uint32_t)u[1] << 8) | ((uint32_t)u[8]  << 16) | ((uint32_t)u[9]  << 24);
-      const uint32_t w1 = (uint32_t)u[2] | ((uint32_t)u[3] << 8) | ((uint32_t)u[10] << 16) | ((uint32_t)u[11] << 24);
-      const uint32_t w2 = (uint32_t)u[4] | ((uint32_t)u[5] << 8) | ((uint32_t)u[12] << 16) | ((uint32_t)u[13] << 24);
-      const uint32_t w3 = (uint32_t)u[6] | ((uint32_t)u[7] << 8) | ((uint32_t)u[14] << 16) | ((uint32_t)u[15] << 24);
+      for (int m = 0; m < 8; ++m) {
+        const float x = (j0 + 8 + m < n) ? (__half2float(h1[m]) - c) : -448.f;
+        v[8 + m] = isfinite(x) ? x : -448.f;
+      }
+      const uint32_t w0 = (uint32_t)encodeBiasE4M3x2(v[0], v[1]) | ((uint32_t)encodeBiasE4M3x2(v[8],  v[9])  << 16);
+      const uint32_t w1 = (uint32_t)encodeBiasE4M3x2(v[2], v[3]) | ((uint32_t)encodeBiasE4M3x2(v[10], v[11]) << 16);
+      const uint32_t w2 = (uint32_t)encodeBiasE4M3x2(v[4], v[5]) | ((uint32_t)encodeBiasE4M3x2(v[12], v[13]) << 16);
+      const uint32_t w3 = (uint32_t)encodeBiasE4M3x2(v[6], v[7]) | ((uint32_t)encodeBiasE4M3x2(v[14], v[15]) << 16);
       *reinterpret_cast<uint4*>(dst + j0) = make_uint4(w0, w1, w2, w3);
     }
   }
@@ -3950,7 +3957,8 @@ inline void encodeAllBias8(TransformerCache& tc, int n, const char* prefix = "dt
   tc.stride8 = stride8;
   fl90::PV_HACC_USED = true;
   const int rowsTotal = 16 * n;
-  encodeBiasCode1K<<<dim3((unsigned)((rowsTotal + 3) / 4), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfPtr());
+  static const float e4Shift = getenv("AF3_TOK_B8_E4_SHIFT") ? (float)atof(getenv("AF3_TOK_B8_E4_SHIFT")) : 2.0f;
+  encodeBiasCode1K<<<dim3((unsigned)((rowsTotal + 3) / 4), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfPtr(), e4Shift);
 }
 
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
@@ -6133,11 +6141,10 @@ struct AtomTomaPlan {
 };
 
 inline bool atomTomaEnabled() {
+  if (!lfmath::allowToma() || !DIFF_HALF || !ATOM_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   const int m = atom_toma::modeEnv();
   if (m == 0) return false;
-  if (!DIFF_HALF || !ATOM_HALF) return false;
   if (atom_toma::identity()) return true;
-  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   return true;
 }
 
@@ -7226,7 +7233,7 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   if (tomaSteps <= 0 || !enabled) return false;
   const std::string Tn = "diffusion.transformer";
   const int n = f.n;
-  static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 256 : 0);
+  static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 193 : 0);   // (8a2: faster from 182 tokens on, slower at 170 and below)
   if (!tomaIdentity() && n < minN) return false;
   const int C = (int)M.meta(Tn + ".channels");
   const int perToken = (int)M.meta("diffusion.perTokenChannels");

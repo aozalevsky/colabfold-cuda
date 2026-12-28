@@ -238,7 +238,7 @@ TR90_DEVI void ggChainRS136h(uint32_t (&acc)[32], uint32_t (&ab)[2], const uint3
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false, int RW = 2, bool KVRND = false, bool HACC = false, bool QPK16 = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false, int RW = 2, bool KVRND = false, bool HACC = false, bool QPK16 = false, bool TK = false>   // (#1229) TK: the fused merged-key store (level 3 only) compiled in
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -1037,7 +1037,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
               barSync(1 + cw);
             }
-            const int tkSlot = (p.kv8p && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
+            const int tkSlot = (TK && (p.kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
             if (tkSlot >= 0 && p.tkG == 8) {
               const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
@@ -1140,7 +1140,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
             const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
             const uint32_t ysA = su(Ys);
-            const int tkSlot = (p.kv8p && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
+            const int tkSlot = (TK && (p.kv8p && p.tkTileSlot)) ? p.tkTileSlot[b0 / 64] : -1000000;
             if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
               for (int grp = 0; grp < 4; ++grp) {
@@ -1662,7 +1662,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
           barSync(1 + cw);
         }
-        const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
+        const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
         if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -2101,7 +2101,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + cw);
           }
-          const int tkSlot = p.tkTileSlot ? p.tkTileSlot[b0 / 64] : -1000000;
+          const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[b0 / 64] : -1000000;
           if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
@@ -3037,9 +3037,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
               fl90::TRI_KEY_FUSED_IRREG = irrBuf; fl90::TRI_KEY_FUSED_NIRREG = pl.nIrreg;
             }
           }
-          static LF_TLS bool attrQ = false;
-          if (!attrQ) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,Q8,H>"); attrQ = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+          if (p.tkTileSlot) {      // (#1229: level 3, the fused merged-key store)
+            static LF_TLS bool attrTk = false;
+            if (!attrTk) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true, false, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,Q8,H,TK>"); attrTk = true; }
+            trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true, false, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+          } else {
+            static LF_TLS bool attrQ = false;
+            if (!attrQ) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,Q8,H>"); attrQ = true; }
+            trunkPdlLaunchMask<4>(trunkPdlMask(true, n), (goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+          }
         } else {
           static LF_TLS bool attr = false;
           if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, false, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,H>"); attr = true; }
@@ -3133,32 +3139,35 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         fl90::Q8_16_ARMED = true;
       }
       static const int gg3Wg16Env = getenv("AF3_GG_3WG16") ? atoi(getenv("AF3_GG_3WG16")) : 0;   // (SXM 8-fold ABBA BAAB: 2-WG beats 3-WG at 1200 -8.0/-3.0 trk and 1400 -13.0/-11.9 trk; 200 edge gate at :2309 preserved)
-      auto goGgK136 = [&](auto qpkTag) {
-        constexpr bool QPK = decltype(qpkTag)::value;
+      auto goGgK136 = [&](auto qpkTag, auto tkTag) {
+        constexpr bool QPK = decltype(qpkTag)::value, TK = decltype(tkTag)::value;
         if (kvRnd16On(n) && ggHacc && (gg3Wg16Env >= 2 || (gg3Wg16Env == 1 && n >= 1152))) {
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 3, true, true, QPK>), (size_t)LayGG3F16::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,3WG,KV,H>"); attr = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 3, true, true, QPK>), dim3(grid3), dim3(LayGG3F16::NTHR), (size_t)LayGG3F16::K136_SMEM, p);
+          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 3, true, true, QPK, TK>), (size_t)LayGG3F16::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,3WG,KV,H>"); attr = true; }
+          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 3, true, true, QPK, TK>), dim3(grid3), dim3(LayGG3F16::NTHR), (size_t)LayGG3F16::K136_SMEM, p);
         } else if (kvRnd16On(n) && ggHacc) {
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, true, QPK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,KV,H>"); attr = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, true, QPK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, true, QPK, TK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,KV,H>"); attr = true; }
+          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, true, QPK, TK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
         } else if (kvRnd16On(n)) {
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, false, QPK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,KV>"); attr = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, false, QPK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, false, QPK, TK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,KV>"); attr = true; }
+          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, true, false, QPK, TK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
         } else if (ggHacc) {
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, true, QPK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,H>"); attr = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, true, QPK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, true, QPK, TK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136,H>"); attr = true; }
+          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, true, QPK, TK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
         } else {
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, false, QPK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136>"); attr = true; }
-          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, false, QPK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+          if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, false, QPK, TK>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136>"); attr = true; }
+          trunkPdlLaunchMask<4>(trunkPdlMask(false, n), (goutgGin90K<false, false, ParamsGG, true, true, false, false, true, 2, false, false, QPK, TK>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
         }
       };
-      if (p.qPk) goGgK136(std::true_type{});
-      else       goGgK136(std::false_type{});
+      if (p.tkTileSlot) {      // (#1229: level 3, the fused merged-key store)
+        if (p.qPk) goGgK136(std::true_type{}, std::true_type{});
+        else       goGgK136(std::false_type{}, std::true_type{});
+      } else if (p.qPk) goGgK136(std::true_type{}, std::false_type{});
+      else       goGgK136(std::false_type{}, std::false_type{});
     } else if (ggFold) {
       auto goGgFold = [&](auto qpkTag) {
         constexpr bool QPK = decltype(qpkTag)::value;

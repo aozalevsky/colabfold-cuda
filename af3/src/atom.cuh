@@ -873,6 +873,10 @@ __device__ __forceinline__ uint32_t unpackE8H2(uint16_t e) {
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h) : "h"(e));
   return h;
 }
+__device__ __forceinline__ void unpackE8H2Pair(uint32_t w, uint32_t& lo, uint32_t& hi) {
+  asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+      : "=r"(lo), "=r"(hi) : "r"(w));
+}
 __device__ __forceinline__ uint32_t decGate2(uint16_t u) {
   uint32_t h;
   asm("prmt.b32 %0, %1, 0x00640064, 0x6140;\n" : "=r"(h) : "r"((uint32_t)u));
@@ -1093,14 +1097,13 @@ __device__ __forceinline__ void decode8to16Tile(const uint8_t* __restrict__ src8
     const uint8_t* sp = src8 + (r << 6) + ((c ^ ((r >> 1) & 3)) << 4);
     const int r7 = r & 7;
     const uint2 v0 = *reinterpret_cast<const uint2*>(sp);
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d0 ^ r7) << 4)) = make_uint4(
-        unpackE8H2((uint16_t)(v0.x & 0xffffu)), unpackE8H2((uint16_t)(v0.x >> 16)),
-        unpackE8H2((uint16_t)(v0.y & 0xffffu)), unpackE8H2((uint16_t)(v0.y >> 16)));
+    uint32_t x0, x1, y0, y1;
+    unpackE8H2Pair(v0.x, x0, x1); unpackE8H2Pair(v0.y, y0, y1);
+    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d0 ^ r7) << 4)) = make_uint4(x0, x1, y0, y1);
     asm volatile("" ::: "memory");
     const uint2 v1 = *reinterpret_cast<const uint2*>(sp + 8);
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d1 ^ r7) << 4)) = make_uint4(
-        unpackE8H2((uint16_t)(v1.x & 0xffffu)), unpackE8H2((uint16_t)(v1.x >> 16)),
-        unpackE8H2((uint16_t)(v1.y & 0xffffu)), unpackE8H2((uint16_t)(v1.y >> 16)));
+    unpackE8H2Pair(v1.x, x0, x1); unpackE8H2Pair(v1.y, y0, y1);
+    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d1 ^ r7) << 4)) = make_uint4(x0, x1, y0, y1);
     asm volatile("" ::: "memory");
   }
 }

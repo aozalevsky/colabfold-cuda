@@ -4592,10 +4592,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       for (int rr = 0; rr < 2; ++rr) {
         const int r = warp * 16 + g + rr * 8;
         uint32_t h0, h1, h2, h3;
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
-        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+        asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h1) : "r"(e[rr].x));
+        asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h2), "=r"(h3) : "r"(e[rr].y));
         const int off = r * 64 + ((tig ^ ((r >> 1) & 3)) << 4);
         *reinterpret_cast<uint4*>(dst + off) = make_uint4(h0, h1, h2, h3);
       }
@@ -5315,10 +5313,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         for (int rr = 0; rr < 2; ++rr) {
           const int r = warp * 16 + g + rr * 8;
           uint32_t h0, h1, h2, h3;
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h1) : "r"(e[rr].x));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h2), "=r"(h3) : "r"(e[rr].y));
           const int off = r * 64 + ((tig ^ ((r >> 1) & 3)) << 4);
           *reinterpret_cast<uint4*>(dst + off) = make_uint4(h0, h1, h2, h3);
         }
@@ -6495,10 +6491,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         for (int rr = 0; rr < 2; ++rr) {
           const int r = warp * 16 + g + rr * 8;
           uint32_t h0, h1, h2, h3;
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h1) : "r"(e[rr].x));
+          asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h2), "=r"(h3) : "r"(e[rr].y));
           const int off = r * 64 + ((tig ^ ((r >> 1) & 3)) << 4);
           *reinterpret_cast<uint4*>(dst + off) = make_uint4(h0, h1, h2, h3);
         }
@@ -11452,8 +11446,7 @@ __global__ void triKeyPoolKV8PK(const uint8_t* __restrict__ src, uint8_t* __rest
             const int srcKOff = r * 2048 + ks * 32 + (d4 ^ (((ks >> 2) & 1) << 4));
             const uint32_t e4 = *reinterpret_cast<const uint32_t*>(srcRg + (size_t)ts * 16384u + srcKOff);
             uint32_t h01, h23;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h01) : "h"((uint16_t)(e4 & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h23) : "h"((uint16_t)(e4 >> 16)));
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h01), "=r"(h23) : "r"(e4));
             s01 = __hadd2(s01, *reinterpret_cast<const __half2*>(&h01));
             s23 = __hadd2(s23, *reinterpret_cast<const __half2*>(&h23));
           }
@@ -11709,8 +11702,7 @@ __global__ void triKeyPoolTailKV8PK(const uint8_t* __restrict__ irregSrc, uint8_
             const int srcKOff = r * 2048 + ks * 32 + (d4 ^ (((ks >> 2) & 1) << 4));
             const uint32_t e4 = *reinterpret_cast<const uint32_t*>(srcRg + (size_t)ts * 16384u + srcKOff);
             uint32_t h01, h23;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h01) : "h"((uint16_t)(e4 & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h23) : "h"((uint16_t)(e4 >> 16)));
+            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h01), "=r"(h23) : "r"(e4));
             s01 = __hadd2(s01, *reinterpret_cast<const __half2*>(&h01));
             s23 = __hadd2(s23, *reinterpret_cast<const __half2*>(&h23));
           }

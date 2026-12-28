@@ -3,6 +3,7 @@
 #pragma once
 #include <charconv>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1257,14 +1258,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         (void)scratch<half>("ab.gathered", fqR * Wd);
         (void)scratch<__nv_bfloat16>("ab.act16", fqR * Cenc);
         (void)scratch<float>("atoma.scaledC", atoms * (size_t)ns * 3);
-        struct AtomFullWarm { size_t maxQR = 0; bool e8 = false, ffnE8 = false; };
+        // (once per (atom rows, samples), not per new maximum: a smaller job can take an atom feed-forward / attention form whose weights
+        //  no larger job has packed, and a pack inside the capture allocates: "operation not permitted when stream is capturing")
+        struct AtomFullWarm { std::set<std::pair<size_t, int>> rows; bool e8 = false, ffnE8 = false; };
         static LF_TLS AtomFullWarm afw;
         static LF_TLS bool afwHooked = false;
         if (!afwHooked) {
           FORGET_HOOKS.push_back([] { afw = AtomFullWarm{}; });
           afwHooked = true;
         }
-        if (fqR > afw.maxQR) {
+        if (!afw.rows.count({ fullQ1, ns })) {
           const bool savedLate = lfmath::DIFF_LATE_1A;
           lfmath::DIFF_LATE_1A = false;
           float* warmScaled = scratch<float>("dn.scaled", (size_t)ns * atoms * 3);
@@ -1275,7 +1278,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           (void)atomDecoder(dfOpt->enc.tokenAct, dfOpt->enc, dfOpt->dec, nullptr);
           ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false; ENC_ACT32_SKIPPED = false;
           lfmath::DIFF_LATE_1A = savedLate;
-          afw.maxQR = fqR;
+          afw.rows.insert({ fullQ1, ns });
           afw.e8 = afw.e8 || lfmath::ATOM_E8_USED;
           afw.ffnE8 = afw.ffnE8 || lfmath::ATOM_FFN_E8_USED;
         }
@@ -1441,7 +1444,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // Multi-phase joined WHILE graph for ToMA (explicit tomaActive per phase, zero mid-run stall):
       // Splits [2..steps] at the sorted union of active boundaries {tomaCut, trimCut, cutStep} so
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
-      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for short workloads (rows <= 3200 8-bit / 2240 16-bit),
+      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
       // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
       if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1)) {
         const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
@@ -1956,6 +1959,26 @@ inline void writeCifPrerendered(const std::string& path, const CifTemplate& tpl,
   fclose(f);
 }
 
+// %<W>.<P>f of a float, byte for byte: v * 10^P is exact in double (24 + 10 bits), so rint's round-half-even is printf's
+// rounding of the exact value; -0.000 keeps its sign. Out of range or not finite: snprintf. Returns the bytes written.
+template <int W, int P>
+inline int pdbFixed(char* o, float v) {
+  constexpr int S = P == 3 ? 1000 : 100;
+  static_assert(P == 2 || P == 3, "pdbFixed: two or three decimals");
+  if (!(std::fabs(v) < 1e6f)) return snprintf(o, 56, "%*.*f", W, P, (double)v);
+  const bool neg = std::signbit(v);
+  uint32_t u = (uint32_t)std::nearbyint(std::fabs((double)v) * S);
+  char t[16]; int k = 16;
+  for (int i = 0; i < P; ++i) { t[--k] = (char)('0' + u % 10); u /= 10; }
+  t[--k] = '.';
+  do { t[--k] = (char)('0' + u % 10); u /= 10; } while (u);
+  if (neg) t[--k] = '-';
+  const int len = 16 - k, pad = len < W ? W - len : 0;
+  for (int i = 0; i < pad; ++i) o[i] = ' ';
+  memcpy(o + pad, t + k, len);
+  return pad + len;
+}
+
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
   const PdbTemplate& tpl = pdbTemplate();
@@ -1963,7 +1986,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
     FILE* f = openOut(path, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
     // (the lines formatted by ranges on a few threads and written in order - the same bytes: a sample's structure is on
-    // the fold's clock, and snprintf is ~0.7 us an atom. AF3_HOST_PAR=0: one thread)
+    // the fold's clock, and snprintf was ~0.7 us an atom: pdbFixed. AF3_HOST_PAR=0: one thread)
     const size_t nl = tpl.lines.size();
     const int parts = matrixjson::hostThreads(nl, 2048);
     std::vector<std::string> piece(parts);
@@ -1971,15 +1994,16 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
       const size_t l0 = nl * k / parts, l1 = nl * (k + 1) / parts;
       std::string& out = piece[k];
       out.reserve((l1 - l0) * 82);
-      char coords[64];
+      char coords[256];     // (four fields of at most 56 bytes)
       for (size_t li = l0; li < l1; ++li) {
         const auto& tl = tpl.lines[li];
         if (tl.isAtom) {
           out += tl.pre;
-          int nch = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f",
-                             x[tl.slot * 3], x[tl.slot * 3 + 1], x[tl.slot * 3 + 2],
-                             1.0, bfactors ? bfactors[tl.slot] : 0.0);
-          out.append(coords, nch > 0 ? (size_t)nch : 0);
+          int nch = 0;
+          for (int d = 0; d < 3; ++d) nch += pdbFixed<8, 3>(coords + nch, x[tl.slot * 3 + d]);
+          memcpy(coords + nch, "  1.00", 6); nch += 6;
+          nch += pdbFixed<6, 2>(coords + nch, bfactors ? bfactors[tl.slot] : 0.f);
+          out.append(coords, (size_t)nch);
           out += tl.suf;
         } else {
           out += tl.pre;
@@ -2135,11 +2159,17 @@ struct ConfidencesAhead {
   int fd = -1;                               // the temporary
   std::string path, temp;
   size_t ctAt = 0, ctSize = 0;               // where the contact text stands in it, and how long it is
+  char* map = nullptr;                       // optional MAP_SHARED view of [mapOff, mapOff + mapLen)
+  size_t mapOff = 0, mapLen = 0;
   ConfidencesAhead() = default;
   ConfidencesAhead(const ConfidencesAhead&) = delete;
   ConfidencesAhead& operator=(const ConfidencesAhead&) = delete;
   ~ConfidencesAhead() { drop(); }
+  void unmap() {
+    if (map) { ::munmap(map, mapLen); map = nullptr; mapOff = 0; mapLen = 0; }
+  }
   void drop() {
+    unmap();
     if (fd >= 0) { ::close(fd); fd = -1; }
     if (!temp.empty()) { ::unlink(temp.c_str()); temp.clear(); }       // (only ever this sample's temporary)
     ctSize = 0;
@@ -2154,6 +2184,10 @@ struct ConfidencesAhead {
     return true;
   }
 };
+inline bool confidencesMmapOn() {
+  static const bool on = !(getenv("AF3_HOST_MMAP") && !atoi(getenv("AF3_HOST_MMAP")));
+  return on;
+}
 // 1 (default) on, 0 off; for tests: 2 / 4 = the head guessed three bytes long / short (the contact text is put twice),
 // 3 = the last step fails (dropped, and the file written the plain way)
 inline int confidencesAheadMode() {
@@ -2190,7 +2224,8 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     if (lim.rlim_cur != RLIM_INFINITY && (rlim_t)(head + (contactText ? contactText->size() : 0) + rest) > lim.rlim_cur) return;
     static std::atomic<unsigned> serial{0};
     a.temp = a.path + ".part" + std::to_string((long)getpid()) + "-" + std::to_string(serial.fetch_add(1));
-    a.fd = ::open(a.temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    const bool useMmap = confidencesMmapOn() && rest >= (2u << 20);
+    a.fd = ::open(a.temp.c_str(), (useMmap ? O_RDWR : O_WRONLY) | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (a.fd < 0) { a.temp.clear(); return; }
     static const std::vector<char> zeros((size_t)1 << 20, 0);
     auto fill = [&](size_t at, size_t len) {
@@ -2204,7 +2239,23 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     bool ok = fill(0, head);
     if (ok && contactText) { ok = ConfidencesAhead::put(a.fd, contactText->data(), contactText->size(), head); a.ctAt = head; a.ctSize = contactText->size(); }
     ok = ok && fill(head + a.ctSize, rest);
-    if (!ok) a.drop();
+    if (!ok) { a.drop(); return; }
+    if (useMmap) {
+      const long pgL = ::sysconf(_SC_PAGESIZE);
+      const size_t pg = pgL > 0 ? (size_t)pgL : 4096;
+      const size_t paeStart = head + a.ctSize;
+      const size_t mapOff = paeStart & ~(pg - 1);
+      const size_t fileEnd = paeStart + rest;
+      const size_t mapLen = fileEnd - mapOff;
+      void* p = ::mmap(nullptr, mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, (off_t)mapOff);
+      if (p != MAP_FAILED) {
+        a.map = (char*)p; a.mapOff = mapOff; a.mapLen = mapLen;
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+        (void)::madvise(a.map, a.mapLen, MADV_POPULATE_WRITE);
+      }
+    }
   } catch (...) { a.drop(); }
 }
 // <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
@@ -2273,9 +2324,30 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
     auto put = [&](const std::string& t) { ok = ok && ConfidencesAhead::put(ahead->fd, t.data(), t.size(), at); at += t.size(); };
     put(j);
     if (ct) { if (ahead->ctSize && ahead->ctAt == at && ahead->ctSize == ct->size()) at += ct->size(); else put(*ct); }
-    put(mid);
-    for (const auto& part : pae()) put(part);
-    put(tail);
+    const auto& ps = pae();
+    size_t paeTotal = 0;
+    for (const auto& part : ps) paeTotal += part.size();
+    const size_t endAt = at + mid.size() + paeTotal + tail.size();
+    if (ok && ahead->map && at >= ahead->mapOff && endAt <= ahead->mapOff + ahead->mapLen) {
+      char* const base = ahead->map;
+      const size_t moff = ahead->mapOff;
+      std::memcpy(base + (at - moff), mid.data(), mid.size());
+      at += mid.size();
+      const int np = (int)ps.size();
+      std::vector<size_t> off(np);
+      for (int k = 0; k < np; ++k) { off[k] = at; at += ps[k].size(); }
+      matrixjson::forRanges(np, np, [&](int k, int, int) {
+        if (!ps[k].empty()) std::memcpy(base + (off[k] - moff), ps[k].data(), ps[k].size());
+      });
+      std::memcpy(base + (at - moff), tail.data(), tail.size());
+      at += tail.size();
+      ahead->unmap();
+    } else {
+      ahead->unmap();
+      put(mid);
+      for (const auto& part : ps) put(part);
+      put(tail);
+    }
     ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0 && confidencesAheadMode() != 3;
     const int fd = ahead->fd;
     ahead->fd = -1;
@@ -2294,6 +2366,27 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
 // The summary's two n x n reductions, apart from its writing, so that af3.cu's sample thread can run them ahead, from
 // the head's planes where they land on the host: the chains' TM scores (tmTerm: confidence.cuh's tmChainK term, or
 // null for none), and the minimum PAE over ordered chain pairs, [nc][nc], INFINITY where a pair has none
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void confidencesChainScoresRows(const float* tmTerm, const int* of, int n, int nc, int i0, int i1,
+                                       bool singleAllLive, double* rows) {
+  if (singleAllLive && nc == 1) {
+    for (int i = i0; i < i1; ++i) {
+      double s = 0.0;
+      const float* row = tmTerm + (size_t)i * n;
+      for (int j = 0; j < n; ++j) s += row[j];
+      rows[i] = s;
+    }
+    return;
+  }
+  for (int i = i0; i < i1; ++i) {
+    if (of[i] < 0) continue;
+    double* r = rows + (size_t)i * nc;
+    const float* row = tmTerm + (size_t)i * n;
+    for (int j = 0; j < n; ++j) if (of[j] >= 0) r[of[j]] += row[j];
+  }
+}
 inline ptm::Chains confidencesChainScores(const float* tmTerm, int n) {
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
@@ -2303,21 +2396,46 @@ inline ptm::Chains confidencesChainScores(const float* tmTerm, int n) {
     const std::vector<char> frame = tokenFrameMask(n);
     const int parts = matrixjson::hostThreads((size_t)n, 128);
     if (parts == 1) return ptm::chainScores(tmTerm, n, L, frame.data());
+    bool singleAllLive = (nc == 1);
+    for (int j = 0; j < n && singleAllLive; ++j) if (L.of[j] != 0) singleAllLive = false;
     // ptm::chainScores is ptm::rowSums then ptm::reduceRows. The row sums - each anchor's row summed per chain in j
     // order, no row touching another's - by row ranges on a few threads: the same doubles, then the same reduction
     std::vector<double> rows((size_t)n * nc, 0.0);
     matrixjson::forRanges(n, parts, [&](int, int i0, int i1) {
-      for (int i = i0; i < i1; ++i) {
-        if (L.of[i] < 0) continue;
-        double* r = rows.data() + (size_t)i * nc;
-        for (int j = 0; j < n; ++j) if (L.of[j] >= 0) r[L.of[j]] += tmTerm[(size_t)i * n + j];
-      }
+      confidencesChainScoresRows(tmTerm, L.of.data(), n, nc, i0, i1, singleAllLive, rows.data());
     });
     cs = ptm::reduceRows(rows.data(), n, L, frame.data());
   } else {
     cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN);
   }
   return cs;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void confidencesPaeMinRows(const float* pae, const char* frame, const int* asymToChain, int n, int nc,
+                                  int i0, int i1, bool singleAllLive, double* mpart) {
+  if (singleAllLive && nc == 1) {
+    float mn = INFINITY;
+    for (int i = i0; i < i1; ++i) {
+      if (!frame[i]) continue;
+      const float* row = pae + (size_t)i * n;
+      for (int j = 0; j < n; ++j) if (row[j] < mn) mn = row[j];
+    }
+    mpart[0] = (double)mn;
+    return;
+  }
+  for (int i = i0; i < i1; ++i) {
+    if (!frame[i]) continue;
+    int a = asymToChain[i];
+    if (a >= nc) continue;
+    const float* row = pae + (size_t)i * n;
+    double* mrow = mpart + (size_t)a * nc;
+    for (int j = 0; j < n; ++j) {
+      int b = asymToChain[j];
+      if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
+    }
+  }
 }
 inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
@@ -2326,24 +2444,17 @@ inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   const int nc = L.nc();
   const std::vector<char> frame = tokenFrameMask(n);
   std::vector<int> asymToChain(n, nc);
-  for (int i = 0; i < n; ++i)
+  bool singleAllLive = (nc == 1);
+  for (int i = 0; i < n; ++i) {
     asymToChain[i] = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
+    if (asymToChain[i] != 0) singleAllLive = false;
+  }
   // only a token with a frame has a row. By row ranges on a few threads, each range's minima then merged in row order
   // with the scan's own '<' - the first of equal minima stays, as in one pass
   const int parts = matrixjson::hostThreads((size_t)n, 128);
   std::vector<std::vector<double>> part(parts, std::vector<double>((size_t)nc * nc, INFINITY));
   matrixjson::forRanges(n, parts, [&](int k, int i0, int i1) {
-    for (int i = i0; i < i1; ++i) {
-      if (!frame[i]) continue;
-      int a = asymToChain[i];
-      if (a >= nc) continue;
-      const float* row = pae + (size_t)i * n;
-      double* mrow = part[k].data() + (size_t)a * nc;
-      for (int j = 0; j < n; ++j) {
-        int b = asymToChain[j];
-        if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
-      }
-    }
+    confidencesPaeMinRows(pae, frame.data(), asymToChain.data(), n, nc, i0, i1, singleAllLive, part[k].data());
   });
   std::vector<double> mn = std::move(part[0]);
   for (int k = 1; k < parts; ++k)
@@ -2357,7 +2468,8 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
                                     const std::vector<float>& tmTerm, const std::vector<float>& contact,
                                     double ptm, double iptm, double ranking, double meanPlddt,
                                     bool hasClash, double fractionDisordered, const std::vector<double>* maxContactPre = nullptr,
-                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr) {
+                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr,
+                                    bool forceTmTerm = false) {
   const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
@@ -2379,7 +2491,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   fprintf(f, "{\n  \"chain_ids\": [");
   for (int a = 0; a < nc; ++a) fprintf(f, "%s\"%s\"", a ? ", " : "", chainId(chains[a]).c_str());
   fprintf(f, "],\n");
-  if (!tmTerm.empty()) {
+  if (!tmTerm.empty() || forceTmTerm) {
     fprintf(f, "  \"chain_pair_iptm\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
@@ -2426,7 +2538,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
     fprintf(f, "  \"chain_plddt\": [");
     for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, cnt[a] ? sum[a] / cnt[a] : NAN); }
     fprintf(f, "],\n");
-    if (!tmTerm.empty()) {
+    if (!tmTerm.empty() || forceTmTerm) {
       fprintf(f, "  \"chain_ptm\": [");
       for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, chainPtm[a]); }
       fprintf(f, "],\n");
@@ -2453,6 +2565,26 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
   fclose(f);
+}
+inline void writeConfidencesRaw(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
+                                const std::vector<float>& plddt, const float* paePtr, const float* tmTermPtr,
+                                const std::vector<float>& contact,
+                                double ptm, double iptm, double ranking, double meanPlddt,
+                                bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
+                                const std::vector<double>* maxContactPre = nullptr) {
+  writeConfidencesFile(pdbPath, order, n, dense, plddt, contact, contactText, [&] {
+    std::vector<std::string> text(1);
+    text[0].reserve((size_t)n * n * 7 + 64);
+    text[0] += '[';
+    matrixjson::appendRows(text[0], paePtr, n, 0, n);
+    text[0] += ']';
+    return text;
+  });
+  const ptm::Chains cs = confidencesChainScores(tmTermPtr, n);
+  const std::vector<double> mn = confidencesPaeMin(paePtr, n);
+  static const std::vector<float> emptyF;
+  writeConfidencesSummary(pdbPath, order, n, dense, plddt, emptyF, emptyF, contact, ptm, iptm, ranking, meanPlddt, hasClash,
+                          fractionDisordered, maxContactPre, &cs, &mn, tmTermPtr != nullptr);
 }
 inline void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
                              const std::vector<float>& plddt, const std::vector<float>& pae,

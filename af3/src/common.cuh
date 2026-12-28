@@ -213,11 +213,15 @@ inline void processSettings(int& argc, char** argv) {
 //  3 = managed --approx=3 (research-only workload reductions such as late MSA row reduction and trunk key merging; inherits level 2)
 namespace lfmath {
 inline LF_TLS int APPROX_MODE = -1;
+inline LF_TLS bool TOMA_OPT = false;   // (--toma: explicit opt-in for token/atom/confidence merging; requires --approx >= 2)
 inline bool approxManaged() { return APPROX_MODE >= 0; }
 inline int approxLevel() { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
 inline bool allowApprox() { return APPROX_MODE > 0; }
 inline bool allowApprox2() { return APPROX_MODE >= 2; }
 inline bool allowReducedWork() { return APPROX_MODE >= 3; }
+inline void setToma(bool on) { TOMA_OPT = on; }
+inline bool tomaRequested() { return TOMA_OPT; }
+inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
@@ -577,10 +581,10 @@ inline int triKeyGroupEnvRaw() {
   return v;
 }
 inline int triKeyGroupEnv() {
-  return lfmath::allowReducedWork() ? triKeyGroupEnvRaw() : 0;
+  return (lfmath::allowReducedWork() && lfmath::allowToma()) ? triKeyGroupEnvRaw() : 0;
 }
 inline int triKeyGroupFor(int n) {
-  if (!lfmath::allowReducedWork()) return 0;
+  if (!lfmath::allowReducedWork() || !lfmath::allowToma()) return 0;
   const int e = triKeyGroupEnvRaw();
   if (e >= 0) return e;
   return (n >= 768) ? 8 : 4;
@@ -3409,7 +3413,11 @@ inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --mult
 inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
-inline int confTomaGroup() { static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2; return v; }
+inline int confTomaGroup() {
+  if (!lfmath::allowToma()) return 0;
+  static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2;
+  return v;
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

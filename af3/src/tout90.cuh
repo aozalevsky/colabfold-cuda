@@ -355,14 +355,12 @@ __device__ __forceinline__ void lnProdE8ToFa16(uint32_t (&fa)[NF][4], const uint
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     uint32_t hA0, hA2, hB0, hB2, hA1, hA3, hB1, hB3;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA0) : "h"((uint16_t)(raw8[j][0] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA2) : "h"((uint16_t)(raw8[j][0] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB0) : "h"((uint16_t)(raw8[j][1] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB2) : "h"((uint16_t)(raw8[j][1] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA1) : "h"((uint16_t)(raw8[j][2] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hA3) : "h"((uint16_t)(raw8[j][2] >> 16)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB1) : "h"((uint16_t)(raw8[j][3] & 0xffffu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hB3) : "h"((uint16_t)(raw8[j][3] >> 16)));
+    auto decP = [](uint32_t w, uint32_t& lo, uint32_t& hi) __attribute__((always_inline)) {
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+          : "=r"(lo), "=r"(hi) : "r"(w));
+    };
+    decP(raw8[j][0], hA0, hA2); decP(raw8[j][1], hB0, hB2);
+    decP(raw8[j][2], hA1, hA3); decP(raw8[j][3], hB1, hB3);
     fa[2 * j][0] = hA0; fa[2 * j][1] = hB0; fa[2 * j][2] = hA2; fa[2 * j][3] = hB2;
     fa[2 * j + 1][0] = hA1; fa[2 * j + 1][1] = hB1; fa[2 * j + 1][2] = hA3; fa[2 * j + 1][3] = hB3;
     const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&hA0));
@@ -1319,7 +1317,7 @@ __device__ __forceinline__ void tgChainS8_64(int32_t (&acc)[32], const uint32_t 
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0, bool KVRND = false, bool HACC = false, int RW = 2, int PROD_MODE = 0, bool QPK16 = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0, bool KVRND = false, bool HACC = false, int RW = 2, int PROD_MODE = 0, bool QPK16 = false, bool TK = false>   // (#1229) TK: the fused merged-key store (level 3 only) compiled in; LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
 // (NE, ASTRA via ChatGPT: no edge tiles in this launch (p.edgeTiles == 0) - every edge branch compiled out, same arithmetic)
 __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
@@ -1815,7 +1813,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
                 barSync(1 + wg);
               }
-              const int tkSlot = (sKv8p && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
+              const int tkSlot = (TK && (sKv8p && p.tkTileSlot)) ? p.tkTileSlot[j0 / 64] : -1000000;
               if (tkSlot >= 0 && p.tkG == 8) {
                 const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
@@ -1917,7 +1915,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               const float vSc = 0.0625f * ((kr == 0u) ? 1.f : (kr == 1u || kr == 5u ? 1.33f : 1.14f));
               const uint32_t vMask = (kr == 0u) ? 0xffffffffu : (kr == 1u || kr == 5u ? 0xf8f8f8f8u : 0xfcfcfcfcu);
               const uint32_t ysA = su(Ys);
-              const int tkSlot = (sKv8p && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
+              const int tkSlot = (TK && (sKv8p && p.tkTileSlot)) ? p.tkTileSlot[j0 / 64] : -1000000;
               if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
                 for (int grp = 0; grp < 4; ++grp) {
@@ -2115,7 +2113,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               const float mSc = 4.f * krSc;
               const float sA0 = invA * (sQkvSc[4 + 2 * HALF + 0] * mSc), sB0 = invB * (sQkvSc[4 + 2 * HALF + 0] * mSc);
               const float sA1 = invA * (sQkvSc[4 + 2 * HALF + 1] * mSc), sB1 = invB * (sQkvSc[4 + 2 * HALF + 1] * mSc);
-              const int tkSlot = p.tkTileSlot ? p.tkTileSlot[j0 / 64] : -1000000;
+              const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
               if (tkSlot >= 0 && p.tkG == 8) {
                 const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
@@ -2215,7 +2213,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               }
             } else {
               // blk == 2 (V): wait_group.read 1 drains Q while K stays in flight on sY+8192 (wait 0 when G=8 K8 had no TMA!)
-              const int tkSlot = p.tkTileSlot ? p.tkTileSlot[j0 / 64] : -1000000;
+              const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
               if constexpr (HALF == 0) {
                 if (issuer) {
                   if (tkSlot >= 0 && p.tkG == 8) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -2731,7 +2729,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + wg);
           }
-          const int tkSlot = p.tkTileSlot ? p.tkTileSlot[j0 / 64] : -1000000;
+          const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
           if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
             for (int nb = 0; nb < 16; ++nb) {
@@ -3558,7 +3556,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
           barSync(1 + wg);
         }
-        const int tkSlot = p.tkTileSlot ? p.tkTileSlot[j0 / 64] : -1000000;
+        const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
         if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -3901,7 +3899,7 @@ inline QkvS8W qkvS8Weight(const half* dQkv, const half* dB) {
   return made[key] = out;
 }
 
-template <bool K8, bool Q8, int LM, bool E8>
+template <bool K8, bool Q8, int LM, bool E8, bool TK = false>
 inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = false) {   // (the no-edge form of toutGin90K, its own smem attribute once)
   const int tgH = (lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !(K8 && p.v8t && !p.v8only)) ? tgHaccEnv() : 0;
   if constexpr (K8 && Q8 && LM == 3) {   // (#355: the packed 8a form with its flags as constants, AF3_TG_SP=0 off)
@@ -3916,65 +3914,65 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
             PROD_P8.i8Able = true;
             if (PROD_P8.mode == 3) {      // (#727)
               static LF_TLS bool attrQ3P3 = false;
-              if (!attrQ3P3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 3>), (size_t)L3Q::SMEM + 256, "tout90::toutGin90KSP_H3Q8_I8"); attrQ3P3 = true; }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 3>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM + 256, p);
+              if (!attrQ3P3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 3, false, TK>), (size_t)L3Q::SMEM + 256, "tout90::toutGin90KSP_H3Q8_I8"); attrQ3P3 = true; }
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 3, false, TK>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM + 256, p);
               PROD_P8.ran = true;
               return;
             }
             if (PROD_P8.mode == 2) {
               static LF_TLS bool attrQ3P2 = false;
-              if (!attrQ3P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_P8"); attrQ3P2 = true; }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
+              if (!attrQ3P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2, false, TK>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_P8"); attrQ3P2 = true; }
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2, false, TK>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
               PROD_P8.ran = true;
               return;
             }
             if (PROD_P8.mode == 1) {
               static LF_TLS bool attrQ3P1 = false;
               if (!attrQ3P1) {
-                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 1>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_AMAX");
-                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_P8");
+                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 1, false, TK>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_AMAX");
+                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 2, false, TK>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8_P8");
                 attrQ3P1 = true;
               }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 1>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 1, false, TK>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
               PROD_P8.ran = true;
               return;
             }
             static LF_TLS bool attrQ3 = false;
-            if (!attrQ3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 0>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8"); attrQ3 = true; }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 0>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
+            if (!attrQ3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 0, false, TK>), (size_t)L3Q::SMEM, "tout90::toutGin90KSP_H3Q8"); attrQ3 = true; }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 3, 0, false, TK>), dim3(g3), dim3(L3Q::NTHR), (size_t)L3Q::SMEM, p);
             return;
           } else {
             using L2Q = LayTG_<2, false, true>;
             if (PROD_P8.mode == 2) {
               static LF_TLS bool attrQ2P2 = false;
-              if (!attrQ2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_P8"); attrQ2P2 = true; }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
+              if (!attrQ2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2, false, TK>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_P8"); attrQ2P2 = true; }
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2, false, TK>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
               PROD_P8.ran = true;
               return;
             }
             if (PROD_P8.mode == 1) {
               static LF_TLS bool attrQ2P1 = false;
               if (!attrQ2P1) {
-                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 1>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_AMAX");
-                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_P8");
+                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 1, false, TK>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_AMAX");
+                smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 2, false, TK>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8_P8");
                 attrQ2P1 = true;
               }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 1>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 1, false, TK>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
               PROD_P8.ran = true;
               return;
             }
             static LF_TLS bool attrQ2 = false;
-            if (!attrQ2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 0>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8"); attrQ2 = true; }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 0>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
+            if (!attrQ2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 0, false, TK>), (size_t)L2Q::SMEM, "tout90::toutGin90KSP_H2Q8"); attrQ2 = true; }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 2, false, true, 2, 0, false, TK>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
             return;
           }
         }
         if ((tgH == 1 && p.L <= 512 && PROD_P8.mode == 0) || tgH == 3) {      // (#933: an E4M3 product has its own three-warpgroup form below)
           using L3 = LayTG_<3, true>;
           static LF_TLS bool attrS3 = false;
-          if (!attrS3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3"); attrS3 = true; }
+          if (!attrS3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 0, false, TK>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3"); attrS3 = true; }
           const unsigned g3 = (unsigned)std::min((p.tiles + 2) / 3, sms);
-          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 0, false, TK>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
           return;
         }
         if (tgH > 0) {
@@ -3984,49 +3982,49 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
             const unsigned g3 = (unsigned)std::min((p.tiles + 2) / 3, sms);
             if (PROD_P8.mode == 2) {
               static LF_TLS bool attrS3P2 = false;
-              if (!attrS3P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8"); attrS3P2 = true; }
-              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+              if (!attrS3P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2, false, TK>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8"); attrS3P2 = true; }
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2, false, TK>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
               PROD_P8.ran = true;
               return;
             }
             static LF_TLS bool attrS3P1 = false;
             if (!attrS3P1) {
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_AMAX");
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1, false, TK>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_AMAX");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2, false, TK>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8");
               attrS3P1 = true;
             }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1, false, TK>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
             PROD_P8.ran = true;
             return;
           }
           if (PROD_P8.mode == 2) {
             static LF_TLS bool attrS2P2 = false;
-            if (!attrS2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_P8"); attrS2P2 = true; }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+            if (!attrS2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_P8"); attrS2P2 = true; }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2, false, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
             PROD_P8.ran = true;
             return;
           }
           if (PROD_P8.mode == 1) {
             static LF_TLS bool attrS2P1 = false;
             if (!attrS2P1) {
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_AMAX");
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_P8");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 1, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_AMAX");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_P8");
               attrS2P1 = true;
             }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 1>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 1, false, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
             PROD_P8.ran = true;
             return;
           }
           static LF_TLS bool attrS2 = false;
-          if (!attrS2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2"); attrS2 = true; }
-          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+          if (!attrS2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 0, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2"); attrS2 = true; }
+          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 0, false, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
           return;
         }
       }
       static LF_TLS bool attrS = false;
-      if (!attrS) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP"); attrS = true;
+      if (!attrS) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, false, 2, 0, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP"); attrS = true;
                     if (getenv("AF3_TG_SP_SHOW")) fprintf(stderr, "toutGin90K SP form taken (E8=%d)\n", (int)E8); }
-      trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true, 1>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+      trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true, 1, false, false, 2, 0, false, TK>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
       return;
     }
   }
@@ -4037,60 +4035,60 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
         if (tgH > 0) {
           if (PROD_P8.mode == 2) {
             static LF_TLS bool attrKvH2P2 = false;
-            if (!attrKvH2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_P8"); attrKvH2P2 = true; }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+            if (!attrKvH2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_P8"); attrKvH2P2 = true; }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
             PROD_P8.ran = true;
             return true;
           }
           if (PROD_P8.mode == 1) {
             static LF_TLS bool attrKvH2P1 = false;
             if (!attrKvH2P1) {
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 1, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_AMAX");
-              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_P8");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 1, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_AMAX");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 2, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2_P8");
               attrKvH2P1 = true;
             }
-            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 1, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 1, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
             PROD_P8.ran = true;
             return true;
           }
           static LF_TLS bool attrKvH2 = false;
-          if (!attrKvH2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2"); attrKvH2 = true; }
-          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+          if (!attrKvH2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2"); attrKvH2 = true; }
+          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
           return true;
         }
         static LF_TLS bool attrKv = false;
-        if (!attrKv) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, false, 2, 0, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KV"); attrKv = true; }
-        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, false, 2, 0, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+        if (!attrKv) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, false, 2, 0, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KV"); attrKv = true; }
+        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, false, 2, 0, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
         return true;
       }
       if (tgH > 0) {
         if (PROD_P8.mode == 2) {
           static LF_TLS bool attrH2P2 = false;
-          if (!attrH2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_P8"); attrH2P2 = true; }
-          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+          if (!attrH2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_P8"); attrH2P2 = true; }
+          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
           PROD_P8.ran = true;
           return true;
         }
         if (PROD_P8.mode == 1) {
           static LF_TLS bool attrH2P1 = false;
           if (!attrH2P1) {
-            smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 1, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_AMAX");
-            smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_P8");
+            smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 1, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_AMAX");
+            smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 2, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2_P8");
             attrH2P1 = true;
           }
-          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 1, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+          trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 1, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
           PROD_P8.ran = true;
           return true;
         }
         static LF_TLS bool attrH2 = false;
-        if (!attrH2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 0, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2"); attrH2 = true; }
-        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 0, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+        if (!attrH2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 0, QPK, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_H2"); attrH2 = true; }
+        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 2, 0, QPK, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
         return true;
       }
       if constexpr (QPK) {
         static LF_TLS bool attrPk = false;
-        if (!attrPk) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_PK"); attrPk = true; }
-        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+        if (!attrPk) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, true, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_PK"); attrPk = true; }
+        trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, true, TK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
         return true;
       }
       return false;
@@ -4098,8 +4096,8 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
     if (p.qPk ? goNE16(std::true_type{}) : goNE16(std::false_type{})) return;
   }
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE"); attr = true; }
-  trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+  if (!attr) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, false, TK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE"); attr = true; }
+  trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true, 0, false, false, 2, 0, false, TK>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
 }
 inline bool canProdP8Gin(int L, int Lp) {
   static const bool hopper = hopperKernels();
@@ -4410,14 +4408,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   }
   if (ne) {
     if (FUSE_GIN.k8 && FUSE_GIN.q8) {
-      if (e8 && lm == 3) tgLaunchNE<true, true, 3, true>(grid, sms, p, qkv8On);
+      if (e8 && lm == 3) p.tkTileSlot ? tgLaunchNE<true, true, 3, true, true>(grid, sms, p, qkv8On) : tgLaunchNE<true, true, 3, true>(grid, sms, p, qkv8On);
       else if (e8) tgLaunchNE<true, true, 2, true>(grid, sms, p);
       else if (lm == 3) tgLaunchNE<true, true, 3, false>(grid, sms, p);
       else if (lm == 2) tgLaunchNE<true, true, 2, false>(grid, sms, p);
       else if (lm == 1) tgLaunchNE<true, true, 1, false>(grid, sms, p);
       else tgLaunchNE<true, true, 0, false>(grid, sms, p);
     } else {
-      if (lm == 3) tgLaunchNE<false, false, 3, false>(grid, sms, p);
+      if (lm == 3) p.tkTileSlot ? tgLaunchNE<false, false, 3, false, true>(grid, sms, p) : tgLaunchNE<false, false, 3, false>(grid, sms, p);
       else if (lm == 2) tgLaunchNE<false, false, 2, false>(grid, sms, p);
       else if (lm == 1) tgLaunchNE<false, false, 1, false>(grid, sms, p);
       else tgLaunchNE<false, false, 0, false>(grid, sms, p);
