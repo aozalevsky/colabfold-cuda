@@ -2454,6 +2454,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT = fl90::GateOut{};
         fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && heads == 4 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
+        // Block-sparse 8-bit pair attention eligibility: Pairformer blocks >= skipB on coarse passes (default 0..7, leaving 8..10 dense).
+        static const int spSkipB = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : 2;
+        static const int spCoarse = getenv("AF3_FL_SP_COARSE") ? atoi(getenv("AF3_FL_SP_COARSE")) : 1;
+        const size_t pfPos = pre.find("pairformerBlocks.");
+        const int pfBlk = (pfPos != std::string::npos) ? atoi(pre.c_str() + pfPos + 17) : -1;
+        fl90::GATE_OUT.sparseOk = (pfBlk >= spSkipB) && (spCoarse == 0 || lfmath::TRUNK_COARSE) &&
+                                  lfmath::allowApprox2() && !fl90::CONF_LAST_BLOCK && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         if (fl90::GATE_OUT.want && q8on) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
