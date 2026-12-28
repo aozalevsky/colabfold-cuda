@@ -233,6 +233,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
 
 // X85/X114/X120: 8-bit (E4M3 Q/K, FP16 V/Bias or PV8T E4M3 V^T or packed 16 KiB K8+V8T) R=4 rows x TQ=4 query tiles.
 // When QWG=true (V8T>0), quads assign 1 query tile per WG across 4 rows, holding 8 bias words in registers and preserving fused PV + next QK overlap.
+#ifndef LF_FL_SP_KEEP_LAST
+#define LF_FL_SP_KEEP_LAST 1
+#endif
+#ifndef LF_FL_SP_FORCE_TAIL
+#define LF_FL_SP_FORCE_TAIL LF_FL_SP_KEEP_LAST
+#endif
+#if LF_FL_SP_KEEP_LAST && !LF_FL_SP_FORCE_TAIL
+#error "LF_FL_SP_KEEP_LAST needs LF_FL_SP_FORCE_TAIL"
+#endif
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false, int PAIR8 = 0, bool GATED = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
@@ -564,6 +573,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
     }
     const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+    if constexpr (LAST < 64 && LF_FL_SP_FORCE_TAIL) m |= (1u << (tiles - 1));   // (GENIE: one consumer sequence)
     m &= fullM;
     if (__popc(m) < 3) m = (m | 7u) & fullM;
     return m;
@@ -846,14 +856,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } while (0)
-        if constexpr (SPARSE && LAST == 64) {
+        if constexpr (SPARSE && (LAST == 64 || LF_FL_SP_KEEP_LAST)) {
           STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
           for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 2; ++it, ++u) {
             STEP3_8_BS1F(it, false, 64, false, true, 64, false);
           }
-          STEP3_8_BS1F((rdSpMeta(qs) & 1u) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
-          STEP3_8_BS1F((rdSpMeta(qs) & 1u) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
+          STEP3_8_BS1F((LAST < 64 || (rdSpMeta(qs) & 1u)) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
+          STEP3_8_BS1F((LAST < 64 || (rdSpMeta(qs) & 1u)) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
         } else if constexpr (SPARSE) {
           STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
@@ -1110,14 +1120,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           } \
         } \
       } while (0)
-      if constexpr (SPARSE && LAST == 64) {
+      if constexpr (SPARSE && (LAST == 64 || LF_FL_SP_KEEP_LAST)) {
         STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
         for (int it = 1; it < (int)(rdSpMeta(qs) >> 1) - 2; ++it, ++u) {
           STEP4_8_QWG(it, false, 64, false, true, 64, false);
         }
-        STEP4_8_QWG((rdSpMeta(qs) & 1u) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
-        STEP4_8_QWG((rdSpMeta(qs) & 1u) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
+        STEP4_8_QWG((LAST < 64 || (rdSpMeta(qs) & 1u)) ? (tiles - 2) : -1, false, 64, false, true, LAST, true); ++u;
+        STEP4_8_QWG((LAST < 64 || (rdSpMeta(qs) & 1u)) ? (tiles - 1) : 0,  false, LAST, true, false, LAST, true); ++u;
       } else if constexpr (SPARSE) {
         STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
