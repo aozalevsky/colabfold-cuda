@@ -1140,14 +1140,18 @@ inline int confTomaPlan(int n) {
     if (confNaG <= 1) return n;
     gEff = std::min(gEff, confNaG);
   }
+  static const int confWeakOff = getenv("AF3_COCC_WEAK_CONF") ? atoi(getenv("AF3_COCC_WEAK_CONF")) : 0;
+  static const float confWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
   const bool useConfCocc = (confCocc > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n);
+  if (confWeakOff > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n && fl90::COCC_FOLD.hasWeakIface) return n;
+  const float effConfKeep = (useConfCocc && confWeakKeep >= 0.f && fl90::COCC_FOLD.hasWeakIface) ? std::max(confCoccKeep, confWeakKeep) : confCoccKeep;
   auto canMergeConf = [&](int i) -> bool {
     if (!stdProt(i)) return false;
     if (!useConfCocc) return true;
-    // Preserve chain termini 1:1 and top-K high-C^occ tokens 1:1
+    // Preserve chain termini 1:1 and top-K high-C^occ / protected short-chain tokens 1:1
     if (i == 0 || !stdProt(i - 1) || asymId[i - 1] != asymId[i]) return false;
     if (i + 1 >= n || !stdProt(i + 1) || asymId[i + 1] != asymId[i]) return false;
-    if (fl90::COCC_FOLD.chainPct[i] >= (1.f - confCoccKeep)) return false;
+    if (fl90::COCC_FOLD.chainPct[i] >= (1.f - effConfKeep) || fl90::COCC_FOLD.chainPct[i] >= 0.9999f) return false;
     return true;
   };
   for (int i = 0; i < n;) {

@@ -6480,9 +6480,11 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
     fullRealCount += realCnt;
     if (realCnt == 0) continue;
     static const int atomaCocc = getenv("AF3_ATOM_TOMA_COCC") ? atoi(getenv("AF3_ATOM_TOMA_COCC")) : 0;
-    static const float atomaCoccKeep = getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.90f) : 0.30f;
+    static const float atomaCoccKeep = getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.30f;
+    static const float atomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
+    const float effAtomKeep = (atomaWeakKeep >= 0.f && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.hasWeakIface) ? std::max(atomaCoccKeep, atomaWeakKeep) : atomaCoccKeep;
     const bool atomaProtCocc = (atomaCocc > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n &&
-                                fl90::COCC_FOLD.chainPct[t] >= (1.f - atomaCoccKeep));
+                                (fl90::COCC_FOLD.chainPct[t] >= (1.f - effAtomKeep) || fl90::COCC_FOLD.chainPct[t] >= 0.9999f));
     // Require a live, unmasked CA anchor to merge; missing/masked CA falls back cleanly to 1:1!
     if (!idMode && isStdProt(t) && !atomaProtCocc && realCnt >= 2 && caSlot >= 0) {
       const int repA = t * dense + caSlot;
@@ -7526,10 +7528,12 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
         ++pairs; p += 2;
       }
     } else {
+      static const float tomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
+      const float effTomaKeep = (tomaWeakKeep >= 0.f && fl90::COCC_FOLD.hasWeakIface) ? std::max(tomaCoccKeep, tomaWeakKeep) : tomaCoccKeep;
       auto tokMaxG = [&](int idx) -> int {
         const float pct = fl90::COCC_FOLD.chainPct[idx];
-        if (pct >= (1.f - tomaCoccKeep)) return 1;
-        if (tomaCocc >= 2 && pct >= (1.f - tomaCoccKeep - tomaCoccKeep2)) return std::min(grp, 2);
+        if (pct >= 0.9999f || pct >= (1.f - effTomaKeep)) return 1;
+        if (tomaCocc >= 2 && pct >= (1.f - effTomaKeep - tomaCoccKeep2)) return std::min(grp, 2);
         return grp;
       };
       while (p < pEnd) {

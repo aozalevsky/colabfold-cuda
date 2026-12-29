@@ -1039,7 +1039,9 @@ static int foldMain(int argc, char** argv) {
         tkCoccMode > 0 ||
         (getenv("AF3_TOMA_COCC") && atoi(getenv("AF3_TOMA_COCC")) > 0) ||
         (getenv("AF3_ATOM_TOMA_COCC") && atoi(getenv("AF3_ATOM_TOMA_COCC")) > 0) ||
-        (getenv("AF3_CONF_TOMA_COCC") && atoi(getenv("AF3_CONF_TOMA_COCC")) > 0));
+        (getenv("AF3_CONF_TOMA_COCC") && atoi(getenv("AF3_CONF_TOMA_COCC")) > 0) ||
+        (getenv("AF3_TOMA_SHORT_MAX") && atoi(getenv("AF3_TOMA_SHORT_MAX")) > 0) ||
+        (getenv("AF3_COCC_WEAK_CONF") && atoi(getenv("AF3_COCC_WEAK_CONF")) > 0));
 
     // Step 0: Populate shared fl90::COCC_FOLD once per fold (<2ms via strided Puse <= 2048)
     auto& coccCtx = fl90::COCC_FOLD;
@@ -1222,6 +1224,18 @@ static int foldMain(int argc, char** argv) {
         std::sort(idx.begin(), idx.end(), [&](int x, int y) { return coccCtx.pureScore[x] < coccCtx.pureScore[y]; });
         const float denom = (float)std::max(1, L - 1);
         for (int k = 0; k < L; ++k) coccCtx.chainPct[idx[k]] = (float)k / denom;
+      }
+      // Optional 1:1 protection for short chains (L <= AF3_TOMA_SHORT_MAX, default 0 = off)
+      if (const char* smEnv = getenv("AF3_TOMA_SHORT_MAX")) {
+        const int shortMax = atoi(smEnv);
+        if (shortMax > 0) {
+          for (int c = 0; c < nCh; ++c) {
+            const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c];
+            if (b - a <= shortMax) {
+              for (int i = a; i < b; ++i) coccCtx.chainPct[i] = 1.0f;
+            }
+          }
+        }
       }
 
       if (tkCoccMode == 2 || (tkCoccMode == 3 && !tkCoccPure) || (tkCoccMode == 5 && !tkCoccPure)) {
