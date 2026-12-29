@@ -11608,6 +11608,12 @@ inline bool sp16WillRun(const Params& p, int mode) {
   ps.bHint = (uint8_t)(biasHintMode() & 1);
   return flFrozen16(ps, true);
 }
+extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
+    const void* smpPtr, const void* qPtr, const void* kPtr,
+    int qLayout, int kInfo, int kvRg4, uint32_t* spBuf,
+    int n, int heads, int spDiag, int minKeep,
+    uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
+    float massFloor, float qkScale, bool is8, cudaStream_t stream);
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
     SP_SLOT = GATE_OUT.spKey;
@@ -11645,6 +11651,13 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
+      if (spSoftWgmmaSelect && spSoftWgmmaSelect(
+              psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
+              reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
+              psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
+              spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc, is8, STREAM)) {
+        return;
+      }
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
