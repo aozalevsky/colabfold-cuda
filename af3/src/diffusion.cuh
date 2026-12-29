@@ -763,7 +763,14 @@ inline constexpr bool qkvHad256On() { return LF_QKV_HAD256 != 0; }
 using QkvPackKey = const half*;
 inline QkvPackKey qkvPackKey(const half* w, bool) { return w; }
 #endif
-#if LF_QKV_HAD256
+// The same rotation in front of an RTX 40 or L40S's e4m3 projection (sm_89, --fp8 --approx, diffE8Lt(): cuBLASLt, one scale for all rows and one a
+// weight), and with it OpenBind-0's e4m3 denoiser back on that card, where LF_DIFF_E8_OB0_SM89 keeps its rows f16 and LF_DIFF_I8_ADA_APPROX_OB0
+// (diffi8.cuh) puts INT8 sums behind them: on, the model takes neither. As LF_QKV_HAD256: 2 = that model alone, 1 = all (the others' forms
+// as they were, their e4m3 rows turned), 0 = none. Off until scored.
+#ifndef LF_QKV_HAD256_SM89
+#define LF_QKV_HAD256_SM89 0
+#endif
+#if LF_QKV_HAD256 || LF_QKV_HAD256_SM89
 // Layout A (lane8): lane in 0..31 holds 8 consecutive channels [lane*8 + 0..7] within a 256-channel third.
 __device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
   auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
@@ -890,6 +897,41 @@ __device__ __forceinline__ void qkvWht256Samples4x2H2(uint2 (&u)[2], int lane) {
   u[0] = make_uint2(w[0], w[1]); u[1] = make_uint2(w[2], w[3]);
 }
 #endif
+#endif
+#if LF_QKV_HAD256_SM89
+inline bool QKV_HAD256_SM89_MODEL = false;      // (set with DIFF_E8LT_ADA_OFF, af3.cu)
+// 🔴 Hopper's kernels follow the rotated row with a scale a row (416 / its peak); cuBLASLt's product has one scale for all rows, so the row
+// stays e4m3 at qkv8Sc (16: the ceiling is 28). A rotated value is at most its third's norm, and the norm of a LayerNorm's whole row is
+// sqrt(768) = 27.7, so only the shift can pass the ceiling, as it could before the rotation - by its third's norm now, where it was by one
+// channel. A value past it is held at 448, not wrapped; --define=LF_E8_SAT=1 counts them ("denoiser: QKV AdaLN (qkv8Sc)").
+// The norm's f16 rows as [thirds][256]: each third turned by H_256 / 16 (a warp a third) and rounded e4m3 at e8
+__global__ void __launch_bounds__(256) qkvHadRowsE8K(const half* __restrict__ x, uint8_t* __restrict__ x8, float e8, size_t thirds) {
+  const size_t t = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (t >= thirds) return;
+  const uint4 raw = *reinterpret_cast<const uint4*>(x + t * 256 + lane * 8);
+  const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+  float v[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(hh[j]); v[2 * j] = f.x; v[2 * j + 1] = f.y; }
+  qkvWht256Lane8(v, lane);
+  auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+  *reinterpret_cast<uint2*>(x8 + t * 256 + lane * 8) = make_uint2(q2(v[0], v[1]) | (q2(v[2], v[3]) << 16), q2(v[4], v[5]) | (q2(v[6], v[7]) << 16));
+}
+// The weight's input side turned the same way, [K][N] f16 to [K][N] f16 (a warp a column, its K channels in thirds): H_256 / 16 is symmetric
+// and its own inverse, so (x H)(H W) = x W before either is rounded. packDenW8 then packs the copy as it packs the weight.
+__global__ void __launch_bounds__(256) qkvHadWK(const half* __restrict__ w, half* __restrict__ out, int K, int N) {
+  const int n = (int)blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (n >= N) return;
+  for (int k0 = 0; k0 < K; k0 += 256) {
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = __half2float(w[(size_t)(k0 + lane * 8 + j) * N + n]); }
+    qkvWht256Lane8(v, lane);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { out[(size_t)(k0 + lane * 8 + j) * N + n] = __float2half(v[j]); }
+  }
+}
 #endif
 #if LF_RF3_DIFF_TOK
 // Token-grouped 5-sample dual-output AdaLN for parallel-attention/FFN blocks with FP8 e4m3 second output
@@ -1336,6 +1378,9 @@ inline size_t& diffE8ResidentBytes() {
 // the source instead of retaining an f16 K-major copy alongside each e4m3 weight.
 #ifndef LF_DIFF_E8_DIRECT
 #define LF_DIFF_E8_DIRECT 1
+#endif
+#if LF_QKV_HAD256_SM89 && !LF_DIFF_E8_DIRECT
+#error "LF_QKV_HAD256_SM89 packs its turned weight through LF_DIFF_E8_DIRECT's packer"
 #endif
 inline bool directDenW8(bool perm) {
   return LF_DIFF_E8_DIRECT && !perm && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
@@ -6099,6 +6144,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     // A single choice for fused rows, fallback rows and both packed-weight caches.
     const bool qkvHad = qkvHad256On();
+#if LF_QKV_HAD256_SM89
+    bool qkvHad89 = false;       // (qkv8's rows and weight turned by H_256 / 16 before they are rounded)
+#endif
     const float qkv8Sc = []() { static const float s = 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     // helixfold3 rotates q (its bias in) and k by the token's index (colabfold-jax SEQ_INDEX_ROPE), in the f16 [q | k | v | g] rows
@@ -6140,6 +6188,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
       qkv8 = (q8m == 1 || (diffE8Lt() && !anyUp)) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+#if LF_QKV_HAD256_SM89
+      // 🔴 (directDenW8: sm_89 with --fp8 --approx, and a packer that keeps nothing by its source's address - the turned copy is scratch,
+      //  one address for every block. Nothing here reads fl90::PV_HACC_OFF: a redone seed takes the same form. qkvHadRowsE8K reads the
+      //  row as half: T is asked here too, whatever encloses this line)
+      qkvHad89 = std::is_same_v<T, half> && qkv8 && QKV_HAD256_SM89_MODEL && directDenW8(false) && !noResidual && !qkvOnly;
+#endif
       // Hybrid FP16 Q/K + per-row/col E4M3 V/G via 144x192 warp-specialized persistent kernel (M > 1344)
       // and token-grid 8-channel dual AdaLN writer beats full-FP16 persistent QKV across L=400..1400.
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
@@ -6253,6 +6307,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!xReadyFromPrevW2) {
 #endif
         if (qkv8 || x16) ADALN_E8 = qkv8Sc;
+#if LF_QKV_HAD256_SM89
+        if (qkvHad89) ADALN_E8 = 0.f;    // (the row f16 into x, as LF_DIFF_E8=0 has it: qkvHadRowsE8K rounds it, after the rotation)
+#endif
         if (qkvHyb && !x16) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
         if ((wQkvI8 || wQkvVgI8) && !qkv8 && !qkvHyb && (!useAct16 || LF_ACTBF_SM8X)) {
           ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
@@ -6275,7 +6332,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad);
+                         at(g, ldn), at(g + C, ldn), ldn,
+#if LF_QKV_HAD256_SM89
+                         qkvHad89 ? at(x, C) :
+#endif
+                         qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -6285,6 +6346,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
         ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr; ADALN_ACT_F16 = false;
+#if LF_QKV_HAD256_SM89
+        if (qkvHad89) qkvHadRowsE8K<<<blocks((size_t)krows * 3, 8), 256, 0, STREAM>>>(reinterpret_cast<const half*>(x), x8, qkv8Sc, (size_t)krows * 3);
+#endif
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
 #if LF_DIFF16_ANY_SM80
         }
@@ -6511,7 +6575,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         static const bool hook = (FORGET_HOOKS.push_back([] { qkvPacked8.clear(); }), true);
         (void)hook;
         const half* wPtr = Wh(wq);
+#if LF_QKV_HAD256_SM89
+        // 🔴 (the turned pack in a map of its own, chosen by the flag that turned this block's rows: the two forms can never meet)
+        static std::map<const half*, std::pair<uint8_t*, float>> qkvPackedHad8;
+        static const bool hookHad = (FORGET_HOOKS.push_back([] { qkvPackedHad8.clear(); }), true);
+        (void)hookHad;
+        auto& w8 = qkvHad89 ? qkvPackedHad8[wPtr] : qkvPacked8[wPtr];
+        if (!w8.first && qkvHad89) {      // (its scale too is the turned copy's: packDenW8 takes it from what it is given)
+          half* wHad = scratch<half>("dt.qkvHadW", (size_t)C * NQ);
+          qkvHadWK<<<blocks(NQ, 8), 256, 0, STREAM>>>(wPtr, wHad, C, NQ);
+          packDenW8(w8, wHad, C, NQ, false);
+        }
+#else
         auto& w8 = qkvPacked8[wPtr];
+#endif
         if (!w8.first) packDenW8(w8, wPtr, C, NQ, false);
         fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
       }

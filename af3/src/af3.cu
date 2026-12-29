@@ -562,6 +562,11 @@ static int foldMain(int argc, char** argv) {
     DIFF_E8_ADA_MODEL = m == "protenix2";
     DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
     DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
+#if LF_QKV_HAD256_SM89
+    QKV_HAD256_SM89_MODEL = LF_QKV_HAD256_SM89 == 1 || m == "openbind0";
+    DIFF_E8LT_ADA_OFF = false;      // 🔴 (the switch's purpose: OpenBind-0's e4m3 forms back on sm_89, its rows turned. Whether its ligands stay is FoldBench's to say)
+    if (m == "openbind0") DIFF_I8_ADA_APPROX = false;      // 🔴 (...and in place of #1139's INT8 sums behind 16-bit rows, as LF_DIFF_E8_OB0_SM89=1 has it: diffi8::active() would take the outputs and transitions)
+#endif
 #if LF_DIFFGLU80_SLAB_SM80
     diffglu80::setSlabModel(m);
 #endif
