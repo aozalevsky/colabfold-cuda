@@ -86,6 +86,7 @@ inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RS
 //  EVERY key, bias included - instead of tile means. One cut for all rows and both directions (ChatGPT): past the floor AF3_FL_SP_FLOOR pct
 //  a tile stays while mass x tiles >= AF3_FL_SP_THR pct; the two groups of 4 rows a block loads share their samples)
 inline int spSoftEnv() { static const int v = getenv("AF3_FL_SP_SOFT") ? atoi(getenv("AF3_FL_SP_SOFT")) : 1; return v; }
+inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? atoi(getenv("AF3_FL_SP_S1_FAST")) : 1; return v; }
 // (#1262, fable/claude: soft selector already picks diagonal tiles by mass, so default DIAG=0 in mode 2 soft; confidence slots 96..103 keep 3 unless AF3_FL_SP_DIAG is set)
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnv() == 2 && spSoftEnv()) ? 0 : (spModeEnv() == 2 ? 3 : 7)); return v; }
@@ -1455,6 +1456,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
   uint32_t* qtMaskG = buf + 16;
   const int spMode = p.tailE, spK = p.tailHA, spDiag = p.tailHB;
+  const bool softOnly = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && lmAlphaPct == -2);
   const float spTau = p.pv8Th, rowTileFrac = p.scale;
   auto warpMax = [](float v) {
 #pragma unroll
@@ -1510,7 +1512,46 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
           }
         }
       }
-      if constexpr (!BT) {
+      if (softOnly) {
+        // Exact bitwise FP16 NaN/+Inf check across all live cells (keeps -Inf 0xfc00 valid; ignores padding for both BT layouts).
+        auto isBadH = [](uint16_t u) -> uint32_t { return ((u & 0x7fffu) > 0x7c00u) | (u == 0x7c00u); };
+        auto checkU4 = [&](uint4 v) -> uint32_t {
+          return isBadH((uint16_t)(v.x & 0xffffu)) | isBadH((uint16_t)(v.x >> 16)) |
+                 isBadH((uint16_t)(v.y & 0xffffu)) | isBadH((uint16_t)(v.y >> 16)) |
+                 isBadH((uint16_t)(v.z & 0xffffu)) | isBadH((uint16_t)(v.z >> 16)) |
+                 isBadH((uint16_t)(v.w & 0xffffu)) | isBadH((uint16_t)(v.w >> 16));
+        };
+        const int nRows = BT ? kcnt : qcnt;
+        const int nCols = BT ? qcnt : kcnt;
+        uint32_t b = 0u;
+        if (nCols == 64) {
+          // 128B swizzle is a bijection within each 64-half SMEM row, so all nRows*8 uint4s are valid live cells.
+          const uint4* p4 = reinterpret_cast<const uint4*>(tPtr);
+          const int tot4 = nRows * 8;
+          for (int idx = lane; idx < tot4; idx += 32) b |= checkU4(p4[idx]);
+        } else {
+          const int tig = lane & 3;
+          for (int r0 = 0; r0 < nRows; r0 += 8) {
+            const int r = r0 + (lane >> 2);
+            if (r < nRows) {
+              for (int sub = 0; sub < 2; ++sub) {
+                const int colBlk = tig * 2 + sub;
+                const int col0 = colBlk * 8;
+                if (col0 >= nCols) continue;
+                const uint4 v = *reinterpret_cast<const uint4*>(tPtr + r * 128 + ((colBlk ^ (r & 7)) << 4));
+                if (col0 + 8 <= nCols) {
+                  b |= checkU4(v);
+                } else {
+                  const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&v);
+                  const int rem = nCols - col0;
+                  for (int e = 0; e < rem; ++e) b |= isBadH(h16[e]);
+                }
+              }
+            }
+          }
+        }
+        if (b) localBad = 1u;
+      } else if constexpr (!BT) {
         // 4 lanes per query row (tig = lane & 3), all 32 lanes stay converged across warp shuffles.
         const int tig = lane & 3;
         for (int r0 = 0; r0 < qcnt; r0 += 8) {
@@ -1665,6 +1706,14 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   if (localBad) atomicOr(&sMeta[0], 1u);
   if (localMixed) atomicOr(&sMeta[2], localMixed);
   __syncthreads();
+
+  if (softOnly) {
+    if (tid == 0) {
+      uint32_t* biasBadG = buf + 65568u + 4096u;
+      biasBadG[h * 32 + qt] = (sMeta[0] != 0u) ? 1u : 0u;
+    }
+    return;
+  }
 
   // Tile-level true-mass log2 LSE: log2(sum_{r,k} 2^{B[r,k]} / (qcnt * 64)).
   for (int kt = warp; kt < tiles; kt += 20) {
@@ -11634,8 +11683,10 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     static LF_TLS bool sReady = false;
     if (!sReady) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SEL_SMEM)); sReady = true; }
     // trunkPdlLaunchMask forwards (psSel, qPtr, kPtr, qLayout, kStrideInfo) identically to BOTH PDL and non-PDL launches.
-    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : -1;
-    trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(640), SEL_SMEM,
+    const bool s1Fast = (spLm64Env() <= 0 && psSel.tailE == 2 && psSel.qBias != nullptr && spS1FastEnv() > 0);
+    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : (s1Fast ? -2 : -1);
+    const unsigned selThr = s1Fast ? 256u : 640u;
+    trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(selThr), SEL_SMEM,
                           psSel, qPtr, kPtr, qLayout, selKInfo);
   };
   if (pIn.biasT) runSelK(std::true_type{}); else runSelK(std::false_type{});
