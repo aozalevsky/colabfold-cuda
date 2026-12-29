@@ -981,7 +981,7 @@ static int foldMain(int argc, char** argv) {
     bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
-    fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+    fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_LM64_QKVG_FUSED_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
@@ -1473,9 +1473,9 @@ static int foldMain(int argc, char** argv) {
     }
     if ((fl90::SPARSE_CALLS || fl90::SPARSE_DENSE_CALLS) && getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
       const int spTr = atoi(getenv("AF3_FL_SP_TRACE"));
-      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u plain_sparse=%u dense=%u\n",
+      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u lm64_qkvg_fused=%u plain_sparse=%u dense=%u\n",
               t.n, fl90::spModeEnv(), fl90::spLm64Env(),
-              fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
+              fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_LM64_QKVG_FUSED_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
       if (spTr >= 2 && fl90::SPARSE_CALLS) {
         uint32_t hSp[16 + 4 * 32] = {};
         CK(cudaStreamSynchronize(STREAM));

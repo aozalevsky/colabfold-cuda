@@ -2730,6 +2730,12 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+          if constexpr (!K8) {
+            if (blk != 0 && !b32k && !isEdge && p.lmKvDst) {
+              fl90::lm64EmitQkvg16(Ys, p.lmKvDst, i, j0 / 64, p.L, p.lmRg4, blk == 2 ? 1 : 0, tid & 127);
+              barSync(1 + wg);
+            }
+          }
         }
         if (b32k) {
           if (!skipOld16) {
@@ -3548,6 +3554,12 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
+        if constexpr (!K8) {
+          if (blk != 0 && !b32k && !isEdge && p.lmKvDst) {
+            fl90::lm64EmitQkvg16(Ys, p.lmKvDst, i, j0 / 64, p.L, p.lmRg4, blk == 2 ? 1 : 0, tid & 127);
+            barSync(1 + wg);
+          }
+        }
       } else if (blk == 2 && sV8t && !isEdge && !sV8only) {   // (#411: dead since the v8only V^T is packed from the accumulators below)
         // v8only: still need Ys populated for the ldmatrix.trans V^T path below (no global f16 V TMA store)
 #pragma unroll
@@ -4351,6 +4363,18 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
           }
           fl90::Q_COMPACT = true;
         }
+      }
+    } else if (!FUSE_GIN.k8 && !FUSE_GIN.q8 && !useEdge && FUSE_GIN.heads == 4 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+               fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS && fl90::spLm64Env() > 0 && fl90::spLm64FuseEnv() > 0 &&
+               (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && L >= fl90::spMinNEnv() && L <= 2048 && L <= fl90::flFastMax(false) &&
+               lfmath::allowApprox()) {
+      const int T = (L + 63) / 64;
+      if (T >= 4 && T <= 32) {
+        const int L4b = (L + 3) & ~3;
+        uint8_t* lmBuf = fl90::lm64Scratch(0, (size_t)L4b * 32768u);
+        fl90::lm64Blk32kPadZero(lmBuf, L);
+        p.lmKvDst = lmBuf; p.lmRg4 = T;
+        fl90::LM64_BLK32K_BUF = lmBuf; fl90::LM64_BLK32K_L = L;
       }
     }
   }

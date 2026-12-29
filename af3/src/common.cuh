@@ -472,6 +472,7 @@ inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS unsigned SPARSE_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_QKVG_CALLS = 0;
+inline LF_TLS unsigned SPARSE_LM64_QKVG_FUSED_CALLS = 0;
 inline LF_TLS unsigned SPARSE_PLAIN_CALLS = 0;
 inline LF_TLS unsigned SPARSE_DENSE_CALLS = 0;
 inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0; return v; }
@@ -670,6 +671,51 @@ __device__ __forceinline__ void lm64EmitBlk32K(
     for (int sp = 2 * T; sp < 64; ++sp) {
       *reinterpret_cast<uint32_t*>(dstSlab + (size_t)sp * 64u + (size_t)dPair * 4u) = 0u;
     }
+  }
+#else
+  (void)Ys; (void)lmBlkDst; (void)row; (void)t; (void)L; (void)T; (void)isV; (void)tw;
+#endif
+}
+
+// Fused non-Blk32K (16a2 FP16 qkvg) 32-token sub-tile landmark emitter from warpgroup SMEM
+// Ys [2 halves (h=0..1, h=2..3)][64 keys][64 half SW128]
+// -> linear unswizzled global lmBlkDst [L4][8 (4 rows x K/V)][64 sub-tiles][32 half].
+// Runs overlapped with the async TMA store to qkvg; zero extra HBM3 reads, zero extra SMEM.
+__device__ __forceinline__ void lm64EmitQkvg16(
+    const uint8_t* __restrict__ Ys, uint8_t* __restrict__ lmBlkDst,
+    int row, int t, int L, int T, int isV, int tw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (row >= L) return;
+  const int h      = tw >> 5;
+  const int lane   = tw & 31;
+  const int dPair  = lane & 15;
+  const int halfK  = (lane >> 4) & 1;
+  const int cChunk = ((h & 1) << 2) | (dPair >> 2);
+  const int cIn    = (dPair & 3) << 2;
+  const int s      = (t << 1) | halfK;
+  const int kStart = s * 32;
+  const int cnt    = (kStart >= L) ? 0 : ((kStart + 32 <= L) ? 32 : (L - kStart));
+  uint8_t* dstSlab = lmBlkDst + (size_t)((row & ~3) + h) * 32768u + (size_t)(2 * (row & 3) + isV) * 4096u;
+  if (cnt <= 0) {
+    *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = 0u;
+  } else {
+    const uint8_t* srcHalf = Ys + (size_t)(h >> 1) * 8192u;
+    float a0 = 0.f, a1 = 0.f;
+    const int k0 = halfK << 5;
+    for (int k = 0; k < cnt; ++k) {
+      const int ks = k0 + k;
+      const uint32_t srcOff = (uint32_t)ks * 128u + (((uint32_t)cChunk ^ (uint32_t)(ks & 7)) << 4) + (uint32_t)cIn;
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(srcHalf + srcOff);
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+      a0 += f.x; a1 += f.y;
+    }
+    const float inv = 1.f / (float)cnt;
+    const __half2 outH = __floats2half2_rn(a0 * inv, a1 * inv);
+    *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = *reinterpret_cast<const uint32_t*>(&outH);
+  }
+  if (t == T - 1 && halfK == 0) {
+    for (int sp = 2 * T; sp < 64; ++sp)
+      *reinterpret_cast<uint32_t*>(dstSlab + (size_t)sp * 64u + (size_t)dPair * 4u) = 0u;
   }
 #else
   (void)Ys; (void)lmBlkDst; (void)row; (void)t; (void)L; (void)T; (void)isV; (void)tw;

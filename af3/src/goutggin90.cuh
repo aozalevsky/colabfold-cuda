@@ -1674,6 +1674,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             issueP(k + 1);
           }
         }
+        if constexpr (!K8) {
+          if (blk != 0 && !b32k && !(EDGE && isEdge) && cf_tt && p.lmKvDst) {
+            fl90::lm64EmitQkvg16(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, blk == 2 ? 1 : 0, tid & 127);
+            barSync(1 + cw);
+          }
+        }
       }
       if (b32k) {
         if (!skipOld16) {
@@ -2116,6 +2122,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             } else if (startNextP && k + 1 < nIter) {
               asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
               issueP(k + 1);
+            }
+          }
+          if constexpr (!K8) {
+            if (blk != 0 && !b32k && !(EDGE && isEdge) && cf_tt && p.lmKvDst) {
+              fl90::lm64EmitQkvg16(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, blk == 2 ? 1 : 0, tid & 127);
+              barSync(1 + cw);
             }
           }
         }
@@ -2938,7 +2950,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     static const int ttEnv = getenv("AF3_GG_TT") ? atoi(getenv("AF3_GG_TT")) : -1;
     const bool want8t = pv8 >= 4 && fl90::v8tWindow(n, pv8) && k8 && q8 && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
     const bool wantBlk32k = !k8 && !q8 && fl90::blk32kOn(n) && !fl90::PV_HACC_OFF;
-    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : (want8t || wantBlk32k);
+    const bool wantLmQkvg = !k8 && !q8 && !wantBlk32k && !useEdge && fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS &&
+                            fl90::spLm64Env() > 0 && fl90::spLm64FuseEnv() > 0 &&
+                            (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) &&
+                            n >= fl90::spMinNEnv() && n <= 2048 && n <= fl90::flFastMax(false) &&
+                            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox();
+    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : (want8t || wantBlk32k || wantLmQkvg);
     if (tt) {
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -3041,6 +3058,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             }
             fl90::Q_COMPACT = true;
           }
+        }
+      } else if (wantLmQkvg) {
+        const int T = (n + 63) / 64;
+        if (T >= 4 && T <= 32) {
+          const int n4b = (n + 3) & ~3;
+          uint8_t* lmBuf = fl90::lm64Scratch(0, (size_t)n4b * 32768u);
+          fl90::lm64Blk32kPadZero(lmBuf, n);
+          p.lmKvDst = lmBuf; p.lmRg4 = T;
+          fl90::LM64_BLK32K_BUF = lmBuf; fl90::LM64_BLK32K_L = n;
         }
       }
       // (fable, #333 for 16-bit: the Blk32K column's transposed tiles scatter the stock bias 2 B at a time, 2.8 KB apart - 8% of

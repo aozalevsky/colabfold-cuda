@@ -139,7 +139,7 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
-  SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_LM64_QKVG_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
+  SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_LM64_QKVG_CALLS = 0; SPARSE_LM64_QKVG_FUSED_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
   V8T_MISS = false;
   void* vp = nullptr;
   CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
@@ -12874,7 +12874,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   const size_t lmBBytes = p.biasT ? ((size_t)heads * 64u * (size_t)biasD0 * 2u)
                                                   : ((size_t)heads * (size_t)n * 64u * 2u);
                   uint8_t* lmBlkBuf = nullptr;
-                  if (useBlk32k && lmBlkFused && lmBlkFusedL == n && spLm64FuseEnv() > 0) {
+                  const bool lmFusedHit = lmBlkFused && lmBlkFusedL == n && spLm64FuseEnv() > 0;
+                  if (lmFusedHit) {
                     lmBlkBuf = const_cast<uint8_t*>(lmBlkFused);
                   } else {
                     lmBlkBuf = lm64Scratch(0, lmBlkBytes);
@@ -12905,7 +12906,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                     launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), false);
                     p.qBias = reinterpret_cast<const float*>(spBufDev());
-                    ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; if (!useBlk32k) ++SPARSE_LM64_QKVG_CALLS; spRan16 = true;
+                    ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; if (!useBlk32k) { ++SPARSE_LM64_QKVG_CALLS; if (lmFusedHit) ++SPARSE_LM64_QKVG_FUSED_CALLS; } spRan16 = true;
                   }
                 } else {
                   const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
