@@ -1852,6 +1852,7 @@ __global__ void __launch_bounds__(256, 8) streamRows_spMode2QkK(
     const float mx = warpMax(myScore);
     const float w = (lane < tiles && myScore > -1e20f && mx > -1e20f) ? exp2f(myScore - mx) : 0.f;
     const float z = warpSum(w);
+    __syncwarp();
     if (!(z > 0.f) || isnan(z) || isinf(z)) {
       if (lane == 0) atomicOr(&sBad, 1u);
       if (lane < tiles) sQ[hf][qt][lane] = 0.f;
