@@ -1749,8 +1749,10 @@ __global__ void __launch_bounds__(256, 8) streamRows_spMode2QkK(
   const float* biasLseG = reinterpret_cast<const float*>(buf + 65568u);
   const uint32_t* biasBadG = buf + 65568u + 4096u;
 
-  __shared__ float sQ[2][32][32];
-  __shared__ float sK[2][32][33];
+  constexpr int MAX_HF = 2;  // 8-row group = at most 2 four-row halves (nLiveHf <= 2)
+  static_assert(MAX_HF == 2, "Phase B/C hf = (idx >= stride) flattening assumes nLiveHf <= 2");
+  __shared__ float sQ[MAX_HF][32][32];  // unpadded: Phase B reads sQ[hf][qt][d] with uniform d (broadcast, conflict-free)
+  __shared__ float sK[MAX_HF][32][33];  // +1 pad: Phase B reads sK[hf][kt=lane][d] across distinct tiles without bank conflicts
   __shared__ uint32_t sBad;
 
   if (tid == 0) sBad = 0u;
@@ -1774,7 +1776,7 @@ __global__ void __launch_bounds__(256, 8) streamRows_spMode2QkK(
     return v;
   };
 
-  const int nLiveHf = (8 * g8 + 4 < n) ? 2 : 1;
+  const int nLiveHf = (8 * g8 + 4 < n) ? MAX_HF : 1;
   const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
   const uint8_t* kU8 = static_cast<const uint8_t*>(kPtr);
   const half* kH16Base = static_cast<const half*>(kPtr);
