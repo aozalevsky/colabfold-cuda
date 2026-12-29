@@ -1724,7 +1724,7 @@ __global__ void __launch_bounds__(640, 1) streamRows_spSelK(
 // Mode 2 Stage 2: per-(g8, head) stride-sampled coarse QxK + bias item-level selector (non-merging, buf[0] == 2).
 // Chooses ONE mask per consumer item (including both halves of 8-row P8/P8T pairs) and writes it identically to all
 // qt slots of that item -> zero consumer union inflation, zero consumer kernel changes.
-__global__ void __launch_bounds__(256) streamRows_spMode2QkK(
+__global__ void __launch_bounds__(256, 8) streamRows_spMode2QkK(
     const __grid_constant__ Params p,
     const void* qPtr, const void* kPtr,
     int qLayout, int kInfo, int kvRg4,
@@ -1750,8 +1750,7 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
   const uint32_t* biasBadG = buf + 65568u + 4096u;
 
   __shared__ float sQ[2][32][32];
-  __shared__ float sK[2][32][32];
-  __shared__ float sW[2][32][32];
+  __shared__ float sK[2][32][33];
   __shared__ uint32_t sBad;
 
   if (tid == 0) sBad = 0u;
@@ -1827,19 +1826,27 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
   }
   __syncthreads();
 
-  // Phase B: Coarse (Q_bar . K_bar) * qkScale + biasLse64 -> per-qt softmax weights sW[hf][qt][kt].
+  // Phase B: Coarse (Q_bar . K_bar) * qkScale + biasLse64 -> per-qt softmax weights (overwriting sQ[hf][qt] in place).
+  // One key tile per lane (kt = lane), broadcast sQ[hf][qt][d], bank-conflict-free sK[hf][kt][d] (stride 33),
+  // 2-half bit-reversed balanced FP32 tree matching XOR shfl reduction order with 0 dot shuffles and REG:32 STACK:0.
+  const int ktSafe = (lane < tiles) ? lane : 0;
   for (int idx = warp; idx < nLiveHf * tiles; idx += 8) {
-    const int hf = idx / tiles;
-    const int qt = idx - hf * tiles;
+    const int hf = (idx >= tiles) ? 1 : 0;
+    const int qt = hf ? (idx - tiles) : idx;
     if (lane == 0 && biasBadG[h * 32 + qt] != 0u) atomicOr(&sBad, 1u);
-    const float qv = sQ[hf][qt][lane];
-    float myScore = -1e30f;
-    for (int kt = 0; kt < tiles; ++kt) {
-      float dot = qv * sK[hf][kt][lane];
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
-      if (lane == kt) myScore = qkScale * dot + biasLseG[(h * 32 + qt) * 32 + kt];
+    auto pr = [&](int d) -> float { return __fmul_rn(sQ[hf][qt][d], sK[hf][ktSafe][d]); };
+    auto q4 = [&](int b) -> float {
+      return __fadd_rn(__fadd_rn(pr(b), pr(b + 16)), __fadd_rn(pr(b + 8), pr(b + 24)));
+    };
+    float d0 = 0.f, d1 = 0.f;
+#pragma unroll 1
+    for (int side = 0; side < 2; ++side) {
+      const float a = __fadd_rn(q4(side), q4(side + 4));
+      const float b = __fadd_rn(q4(side + 2), q4(side + 6));
+      if (side == 0) d0 = __fadd_rn(a, b); else d1 = __fadd_rn(a, b);
     }
+    const float dot = __fadd_rn(d0, d1);
+    const float myScore = (lane < tiles) ? (qkScale * dot + biasLseG[(h * 32 + qt) * 32 + lane]) : -1e30f;
     const int badLane = (lane < tiles) && (isnan(myScore) || (isinf(myScore) && myScore > 0.f));
     if (__any_sync(~0u, badLane) && lane == 0) atomicOr(&sBad, 1u);
     const float mx = warpMax(myScore);
@@ -1847,9 +1854,9 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
     const float z = warpSum(w);
     if (!(z > 0.f) || isnan(z) || isinf(z)) {
       if (lane == 0) atomicOr(&sBad, 1u);
-      if (lane < tiles) sW[hf][qt][lane] = 0.f;
+      if (lane < tiles) sQ[hf][qt][lane] = 0.f;
     } else if (lane < tiles) {
-      sW[hf][qt][lane] = w / z;
+      sQ[hf][qt][lane] = w / z;
     }
   }
   __syncthreads();
@@ -1869,13 +1876,15 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
     uint32_t m = fMask & fullM;
     float kept = warpSum(((lane < tiles) && (((m >> lane) & 1u) != 0u)) ? myP : 0.f);
     while ((kept < massTarget || __popc(m) < minKeep) && m != fullM) {
-      const float cand = (lane < tiles && (((m >> lane) & 1u) == 0u)) ? myP : -1.f;
-      const float bestV = warpMax(cand);
-      const uint32_t tie = __ballot_sync(~0u, lane < tiles && (((m >> lane) & 1u) == 0u) && cand == bestV);
+      const bool avail = (lane < tiles) && (((m >> lane) & 1u) == 0u);
+      const uint32_t candU = (avail && myP > 0.f) ? __float_as_uint(myP) : 0u;
+      uint32_t bestU;
+      asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bestU) : "r"(candU));
+      const uint32_t tie = __ballot_sync(~0u, avail && candU == bestU);
       if (tie == 0u) break;
       const int bestT = __ffs((int)tie) - 1;
       m |= (1u << bestT);
-      if (bestV > 0.f) kept += bestV;
+      if (bestU > 0u) kept += __uint_as_float(bestU);
     }
     if (__popc(m) < 3) m = (m | 7u) & fullM;
     return m & fullM;
@@ -1899,7 +1908,10 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
     nItems = nTrip + 1;
   }
 
-  for (int it = warp; it < nItems; it += 8) {
+  const uint32_t rBits = (1u << ((8 * g8) >> 6)) | ((8 * g8 + 4 < n) ? (1u << ((8 * g8 + 4) >> 6)) : 0u);
+  for (int idx = warp; idx < nLiveHf * nItems; idx += 8) {
+    const int hf = (idx >= nItems) ? 1 : 0;
+    const int it = hf ? (idx - nItems) : idx;
     int qt0 = 0, nq = 0;
     bool isP8 = false;
     if (itemKind == 0) {
@@ -1916,29 +1928,28 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
       else if (it == nTrip - 1){ qt0 = (nTrip - 1) * 4; nq = 2; isP8 = true; }
       else                     { qt0 = tiles - 3; nq = 3; }
     }
-    uint32_t fBase = shKey, qBits = 0u;
+    if (isP8 && hf != 0) continue;
+    uint32_t fMask = shKey, qBits = 0u;
     for (int q = qt0; q < qt0 + nq && q < tiles; ++q) qBits |= 1u << q;
-    const uint32_t rBits = (1u << ((8 * g8) >> 6)) | ((8 * g8 + 4 < n) ? (1u << ((8 * g8 + 4) >> 6)) : 0u);
     const bool all = ((qBits | rBits) & shAll) != 0u;
     if (spDiag & 1) {
-      for (int q = qt0; q < qt0 + nq && q < tiles; ++q) fBase |= (1u << q);
+      for (int q = qt0; q < qt0 + nq && q < tiles; ++q) fMask |= (1u << q);
     }
     if (spDiag & 4) {
       for (int q = qt0; q < qt0 + nq && q < tiles; ++q) {
-        if (q > 0) fBase |= (1u << (q - 1));
-        if (q + 1 < tiles) fBase |= (1u << (q + 1));
+        if (q > 0) fMask |= (1u << (q - 1));
+        if (q + 1 < tiles) fMask |= (1u << (q + 1));
       }
     }
-    if (forceLast) fBase |= (1u << (tiles - 1));
+    if (forceLast) fMask |= (1u << (tiles - 1));
 
+    float myP = 0.f;
     if (isP8) {
-      float myP = 0.f;
       if (lane < tiles) {
-        for (int hf = 0; hf < nLiveHf; ++hf)
+        for (int h2 = 0; h2 < nLiveHf; ++h2)
           for (int q = qt0; q < qt0 + nq && q < tiles; ++q)
-            myP += sW[hf][q][lane];
+            myP += sQ[h2][q][lane];
       }
-      uint32_t fMask = fBase;
       if (spDiag & 2) {
         const int rt0 = (8 * g8) >> 6;
         if (rt0 < tiles) fMask |= (1u << rt0);
@@ -1949,32 +1960,24 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
           if (spDiag & 8) { if (rt1 > 0) fMask |= (1u << (rt1 - 1)); if (rt1 + 1 < tiles) fMask |= (1u << (rt1 + 1)); }
         }
       }
-      const uint32_t m = pickMask(myP, fMask, all);
-      if (lane == 0) {
-        for (int hf = 0; hf < nLiveHf; ++hf) {
-          const int rg = 2 * g8 + hf;
-          uint32_t* dst = itemMaskG + (rg * p.heads + h) * 32;
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
-        }
-      }
     } else {
-      for (int hf = 0; hf < nLiveHf; ++hf) {
-        float myP = 0.f;
-        if (lane < tiles) {
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += sW[hf][q][lane];
-        }
-        uint32_t fMask = fBase;
-        if (spDiag & 2) {
-          const int rt = ((2 * g8 + hf) * 4) >> 6;
-          if (rt < tiles) fMask |= (1u << rt);
-          if (spDiag & 8) { if (rt > 0) fMask |= (1u << (rt - 1)); if (rt + 1 < tiles) fMask |= (1u << (rt + 1)); }
-        }
-        const uint32_t m = pickMask(myP, fMask, all);
-        if (lane == 0) {
-          const int rg = 2 * g8 + hf;
-          uint32_t* dst = itemMaskG + (rg * p.heads + h) * 32;
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
-        }
+      if (lane < tiles) {
+        for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += sQ[hf][q][lane];
+      }
+      if (spDiag & 2) {
+        const int rt = ((2 * g8 + hf) * 4) >> 6;
+        if (rt < tiles) fMask |= (1u << rt);
+        if (spDiag & 8) { if (rt > 0) fMask |= (1u << (rt - 1)); if (rt + 1 < tiles) fMask |= (1u << (rt + 1)); }
+      }
+    }
+    const uint32_t m = pickMask(myP, fMask, all);
+    if (lane == 0) {
+      const int hf0 = isP8 ? 0 : hf;
+      const int hf1 = isP8 ? nLiveHf : (hf + 1);
+      for (int h2 = hf0; h2 < hf1; ++h2) {
+        const int rg = 2 * g8 + h2;
+        uint32_t* dst = itemMaskG + (rg * p.heads + h) * 32;
+        for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
       }
     }
   }
