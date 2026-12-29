@@ -1427,14 +1427,15 @@ static int foldMain(int argc, char** argv) {
       }
 
       const int nCand = (int)candReg.size();
-      if (nCand < 4) {
-        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d nCand=%d < 4 -> skipped\n", tag, n, nCand);
+      const int minRegEff = std::max(4, tkMinReg);
+      if (nCand < minRegEff) {
+        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d nCand=%d < %d -> skipped\n", tag, n, nCand, minRegEff);
         return false;
       }
 
       std::sort(candReg.begin(), candReg.end(), [&](int a, int b) { return tileSc[a] < tileSc[b]; });
       int nPromote = (int)lroundf(irregFrac * (float)nCand);
-      int nRegWant = std::clamp(nCand - nPromote, tkMinReg, nCand);
+      int nRegWant = std::clamp(nCand - nPromote, minRegEff, nCand);
       if (tkG == 8) nRegWant &= ~1;
       if (tkAlignReg) {
         const int mult = (tkG == 8) ? 8 : 4;
