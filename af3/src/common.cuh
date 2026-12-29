@@ -471,6 +471,7 @@ inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(ge
 inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS unsigned SPARSE_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
+inline LF_TLS unsigned SPARSE_LM64_QKVG_CALLS = 0;
 inline LF_TLS unsigned SPARSE_PLAIN_CALLS = 0;
 inline LF_TLS unsigned SPARSE_DENSE_CALLS = 0;
 inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0; return v; }

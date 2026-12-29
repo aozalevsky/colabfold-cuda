@@ -139,7 +139,7 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
-  SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
+  SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_LM64_QKVG_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
   V8T_MISS = false;
   void* vp = nullptr;
   CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
@@ -10782,6 +10782,47 @@ lm64PoolBlk32K(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int r
 #endif
 }
 
+// Unfused pooling kernel for non-Blk32K 16a2 qkvg [row][k][4 (Q,K,V,G)][4 heads][32 half]
+// -> lmBlkDst [r4][8 (4 rows x K/V)][64 sub-tiles][32 half] (identical layout & rounding to lm64PoolBlk32K).
+__global__ static void __launch_bounds__(256)
+lm64PoolQkvg16K(const half* __restrict__ qkvg, uint8_t* __restrict__ dst, int n) {
+#if LF_FL90
+  const int slice = (int)blockIdx.x;   // 0 .. r4-1 (row_group*4 + h)
+  const int tid   = (int)threadIdx.x;
+  const int dPair = tid & 15;          // 16 FP16 pairs = 32 channels
+  const int sub8  = tid >> 4;          // 0..15 -> 8 slabs x 2 halves of 32 sub-tiles
+  const int slab  = sub8 & 7;          // 2*(row&3) + isV
+  const int isV   = slab & 1;
+  const int row   = (slice & ~3) + (slab >> 1);
+  const int h     = slice & 3;
+  const int halfG = sub8 >> 3;         // 0 or 1 -> 32 sub-tiles each (s = halfG*32 .. halfG*32+31)
+  uint8_t* dstSlab = dst + (size_t)slice * 32768u + (size_t)slab * 4096u;
+  const half* srcRow = (row < n)
+      ? (qkvg + (size_t)row * (size_t)n * 512u + (size_t)(1 + isV) * 128u + (size_t)h * 32u + (size_t)dPair * 2u)
+      : nullptr;
+  for (int it = 0; it < 32; ++it) {
+    const int s = halfG * 32 + it;
+    const int kStart = s * 32;
+    const int cnt = (row >= n || kStart >= n) ? 0 : ((kStart + 32 <= n) ? 32 : (n - kStart));
+    if (cnt <= 0) {
+      *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = 0u;
+    } else {
+      float a0 = 0.f, a1 = 0.f;
+      const half* srcK = srcRow + (size_t)kStart * 512u;
+      for (int k = 0; k < cnt; ++k) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(srcK + (size_t)k * 512u);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+        a0 += f.x; a1 += f.y;
+      }
+      const float inv = 1.f / (float)cnt;
+      const __half2 outH = __floats2half2_rn(a0 * inv, a1 * inv);
+      *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = *reinterpret_cast<const uint32_t*>(&outH);
+    }
+  }
+#else
+  (void)qkvg; (void)dst; (void)n;
+#endif
+}
 
 inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   constexpr bool spBs8Ok =
@@ -12785,8 +12826,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             const bool avoid4x3L64 = last > 48 && fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && pvHaccMode16 == 3 && approxExpAllowed() &&
                                      lfmath::allowApprox2();
             const bool short4x3 = fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && heads == 4 && pvHaccMode16 == 3 && short16To4x3(n);   // (claude #718)
-            const bool use4x4_16 = !short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
-                                     fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600);
+            // Opt-in 16-bit LM64 general-length routing (only during SPARSE_PASS with AF3_FL_LM64>0; stock dispatch unchanged when LM64=0).
+            const bool lm64Force4x4 = SPARSE_PASS && spLm64Env() > 0 && (spModeEnv() == 1 || spModeEnv() == 9) &&
+                                      fl4x3Env <= 0 && fl4x4Env != 0 &&
+                                      pvHaccMode16 == 3 && approxExpAllowed() && lfmath::allowApprox() &&
+                                      n >= spMinNEnv() && n <= 2048 && n <= flFastMax(false) &&
+                                      at == 0 && (int)r == n && !tkBlk32kBuf && (useBlk32k || (!qCompact && !blk32kOnly));
+            const bool use4x4_16 = lm64Force4x4 || (!short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
+                                     fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600));
             const bool use4x3_qpk = !use4x4_16 && use4x3_16 && !avoid4x3L64 && fl4x3B32On(n);
             if (qPacked && ((!use4x4_16 && !use4x3_qpk) || !p.qHp)) {
               fprintf(stderr, "flash90: 16b packed Q (AF3_Q16_PACKED) not taken at %d tokens (use4x4=%d use4x3=%d qHp=%d)\n", n, (int)use4x4_16, (int)use4x3_qpk, p.qHp);
@@ -12797,6 +12844,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const int nTri = (4 - (qt1 % 4)) % 4;
               p.items = ((qt1 - 3 * nTri) / 4 + nTri) * rg4 * heads;
               p.biasT = bt16G.armed;   // (fable, #333 for 16-bit)
+              const bool useRh4x4 = (lm64Force4x4 && fl4x3B32On(n) && p.biasT) ? false : useRh;
               // (ChatGPT #676, built by fable: head pairs in the plain row-major EF24 body - not P8 (qt1 % 4 == 2), not SPLIT (qt1 == 16),
               // not Blk32K, not a transposed bias. Q goes to 128 B promotion: two of the four heads of a 256 B line are live)
               // (claude #825: a short last row group runs too - rg4 rounds up and the pair order only moves whole (row group, head) items;
@@ -12804,7 +12852,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               static const bool hPairAnyRows = !(getenv("AF3_H_PAIR_ANY") && !atoi(getenv("AF3_H_PAIR_ANY")));
               static const bool fl16HpairQ6 = !(getenv("AF3_FL16_HPAIR_Q6") && !atoi(getenv("AF3_FL16_HPAIR_Q6")));
               const bool hPairRowOk = fl16HpairQ6 && flMultiProd48(n) && last > 32 && last <= 48 && p6_16On();
-              const bool hPair = useRh && (!p.qHp || p.biasT || hPairRowOk) && (!useBlk32k || (last > 32 && last <= 48 && (p.biasT || hPairRowOk) && p6_16On())) &&
+              const bool hPair = useRh4x4 && (!p.qHp || p.biasT || hPairRowOk) && (!useBlk32k || (last > 32 && last <= 48 && (p.biasT || hPairRowOk) && p6_16On())) &&
                                  heads == 4 && ((r & 3u) == 0 || hPairAnyRows) && (qt1 % 4) != 2 && qt1 != 16 &&
                                  pvHaccMode16 == 3 && lfmath::allowApprox() && approxExpAllowed() && (biasHintMode() & 1) && headPairOn(n);
               if (hPair && !useBlk32k && flQL2pEnv < 0) {
@@ -12819,18 +12867,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               bool spRan16 = false;
               if (sp16WillRun(p, pvHaccMode16)) {
                 if (spLm64Env() > 0) {
-                  if (useBlk32k && n <= 2048 && at == 0 && (int)r == n) {
+                  if ((useBlk32k || (!tkBlk32kBuf && !qCompact && !blk32kOnly)) && n <= 2048 && at == 0 && (int)r == n) {
                   const int r4All = (n + 3) & ~3;
                   const size_t lmBlkBytes = (size_t)r4All * 32768u;
                   const int biasD0 = p.biasT ? ((n + 7) & ~7) : 64;
                   const size_t lmBBytes = p.biasT ? ((size_t)heads * 64u * (size_t)biasD0 * 2u)
                                                   : ((size_t)heads * (size_t)n * 64u * 2u);
                   uint8_t* lmBlkBuf = nullptr;
-                  if (lmBlkFused && lmBlkFusedL == n && spLm64FuseEnv() > 0) {
+                  if (useBlk32k && lmBlkFused && lmBlkFusedL == n && spLm64FuseEnv() > 0) {
                     lmBlkBuf = const_cast<uint8_t*>(lmBlkFused);
                   } else {
                     lmBlkBuf = lm64Scratch(0, lmBlkBytes);
-                    lm64PoolBlk32K<<<(unsigned)r4All, 256, 0, STREAM>>>(blk32kBuf, lmBlkBuf, r4All, blk32kT, n);
+                    if (useBlk32k)
+                      lm64PoolBlk32K<<<(unsigned)r4All, 256, 0, STREAM>>>(blk32kBuf, lmBlkBuf, r4All, blk32kT, n);
+                    else
+                      lm64PoolQkvg16K<<<(unsigned)r4All, 256, 0, STREAM>>>(qkvg, lmBlkBuf, n);
                   }
                   half* lmBiasBuf = reinterpret_cast<half*>(lm64Scratch(1, lmBBytes));
                   const cuuint64_t lmShape4[] = { 32, (cuuint64_t)BK, 8u, (cuuint64_t)r4All };
@@ -12854,7 +12905,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                     launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), false);
                     p.qBias = reinterpret_cast<const float*>(spBufDev());
-                    ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; spRan16 = true;
+                    ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; if (!useBlk32k) ++SPARSE_LM64_QKVG_CALLS; spRan16 = true;
                   }
                 } else {
                   const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
@@ -12866,10 +12917,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 }
               }
               if (!spRan16 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
-              if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16, hPair);
-              else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16, hPair);
-              else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16, hPair);
-              else streamRows16_4x4<BK>(p, sms, useRh, pvHaccMode16, hPair);
+              if (last <= 16) streamRows16_4x4<16>(p, sms, useRh4x4, pvHaccMode16, hPair);
+              else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh4x4, pvHaccMode16, hPair);
+              else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh4x4, pvHaccMode16, hPair);
+              else streamRows16_4x4<BK>(p, sms, useRh4x4, pvHaccMode16, hPair);
               continue;
             }
             if (use4x3_16 && !avoid4x3L64) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
