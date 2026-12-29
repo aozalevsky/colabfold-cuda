@@ -177,11 +177,13 @@ __device__ __forceinline__ uint32_t isBadH2(uint32_t u) {
 }
 #endif  // SPSW_SM90
 
-// Kernel 1: Repack Stage-1 sampled bias rows (spSmpDev, 2 rows/tile) into WGMMA d[0..15] layout + reduce biasBadG -> badHead[h].
+// Kernel 1: Repack Stage-1 sampled bias rows (spSmpDev, 2 rows/tile) into WGMMA d[0..15] layout + reduce biasBadG -> badHead[h],
+// plus exact per-thread 32-bit negInfMask for OOB padding & live -Inf bias cells (prevents large finite Q*K^T from reviving -Inf).
 __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
     const half* __restrict__ smp,
     const uint32_t* __restrict__ biasBadG,
     uint32_t* __restrict__ biasWgU32,
+    uint32_t* __restrict__ negInfMask,
     uint32_t* __restrict__ badHead,
     int N, int tiles) {
 #if SPSW_SM90
@@ -189,14 +191,21 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int rowsQ = 2 * tiles;
   const int kcnt = (kt * 64 + 64 <= N) ? 64 : (N - kt * 64);
+  const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
 
+  __shared__ uint32_t sNegInf[128];
+  __shared__ uint32_t sClampBad;
+  sNegInf[tid] = 0u;
+  if (tid == 0) sClampBad = 0u;
   if (kt == 0) {
     __shared__ uint32_t sBH;
     if (tid == 0) sBH = 0u;
     __syncthreads();
     if (tid < tiles && biasBadG[h * 32 + tid] != 0u) atomicOr(&sBH, 1u);
     __syncthreads();
-    if (tid == 0) badHead[h] = sBH;
+    if (tid == 0 && sBH) atomicOr(&badHead[h], 1u);
+  } else {
+    __syncthreads();
   }
 
   const int n8 = lane >> 2;
@@ -205,24 +214,30 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
   const int halfC = n8 & 1;
   const int kLoc0 = n8 * 8 + tid4 * 2;
   const int kLoc1 = kLoc0 + 1;
-  const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
 
   for (int rm = warp; rm < rowsQ; rm += 4) {
     const int qt = rm >> 1;
     const int q = (rm & 1) * 2;
     const half* rowSmp = smp + ((size_t)((h * 32 + qt) * 4 + q)) * 2048u + (size_t)(kt * 64);
-    float v0 = -10000.f, v1 = -10000.f;
+    float v0 = 0.f, v1 = 0.f;
+    uint32_t mask0 = 0u, mask1 = 0u;
     if (kLoc0 < kcnt) {
       float t = __half2float(rowSmp[kLoc0]);
       if (isnan(t) || (isinf(t) && t > 0.f)) t = 0.f;
-      else if (t < -10000.f) t = -10000.f;
+      else if (isinf(t) && t < 0.f) { t = 0.f; mask0 = 1u; }
+      else if (t < -10000.f) { atomicOr(&sClampBad, 1u); t = -10000.f; }
       v0 = t;
+    } else {
+      mask0 = 1u;
     }
     if (kLoc1 < kcnt) {
       float t = __half2float(rowSmp[kLoc1]);
       if (isnan(t) || (isinf(t) && t > 0.f)) t = 0.f;
-      else if (t < -10000.f) t = -10000.f;
+      else if (isinf(t) && t < 0.f) { t = 0.f; mask1 = 1u; }
+      else if (t < -10000.f) { atomicOr(&sClampBad, 1u); t = -10000.f; }
       v1 = t;
+    } else {
+      mask1 = 1u;
     }
     const __half2 h2 = __floats2half2_rn(v0, v1);
     const uint32_t u32 = *reinterpret_cast<const uint32_t*>(&h2);
@@ -232,9 +247,17 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
     const int tidW  = wDst * 32 + gDst * 4 + tid4;
     const int xyzw  = halfC * 2 + isHi8;
     biasWgU32[((blkB * 4u + (size_t)c) * 128u + (size_t)tidW) * 4u + (size_t)xyzw] = u32;
+    if (mask0 | mask1) {
+      const int regIdx = 4 * c + xyzw;
+      const uint32_t bits = (mask0 << (2 * regIdx)) | (mask1 << (2 * regIdx + 1));
+      atomicOr(&sNegInf[tidW], bits);
+    }
   }
+  __syncthreads();
+  negInfMask[blkB * 128u + (size_t)tid] = sNegInf[tid];
+  if (tid == 0 && sClampBad) atomicOr(&badHead[h], 1u);
 #else
-  (void)smp; (void)biasBadG; (void)biasWgU32; (void)badHead; (void)N; (void)tiles;
+  (void)smp; (void)biasBadG; (void)biasWgU32; (void)negInfMask; (void)badHead; (void)N; (void)tiles;
 #endif
 }
 
@@ -244,6 +267,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     const uint8_t* __restrict__ qU8,
     const void* __restrict__ kPtr,
     const uint4* __restrict__ biasWg,
+    const uint32_t* __restrict__ negInfMask,
     const uint32_t* __restrict__ badHead,
     uint32_t* __restrict__ spBuf,
     int qLayout, int kT, int kvRg4, int H, int N, int tiles,
@@ -366,13 +390,16 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       const int cur = kt & 1;
       if (kt + 1 < tiles) { loadKAsync(kt + 1, cur ^ 1); cpAsyncWait1(); }
       else                { cpAsyncWait0(); }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       wgSync();
 
       const uint32_t kAddr = IS8 ? smemAddr(su.k.sK8[wg][cur]) : smemAddr(su.k.sK16[wg][cur]);
       const uint64_t bDesc0 = IS8 ? desc32(kAddr) : desc64(kAddr);
       const uint64_t bDesc1 = IS8 ? 0ull : desc64(kAddr + 32u);
 
-      const uint4* bPtr = biasWg + ((size_t)h * (size_t)tiles + (size_t)kt) * 4u * 128u;
+      const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
+      const uint4* bPtr = biasWg + blkB * 4u * 128u;
+      const uint32_t mInf = __ldg(&negInfMask[blkB * 128u + (size_t)ltid]);
       uint32_t d[16];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -390,6 +417,31 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       wgCommit();
       wgWait0();
       fenceR16(d);
+
+      // Restore OOB padding & live -Inf masked lanes post-WGMMA so large finite Q*K^T can never revive a -Inf key.
+      // Only check isBadH2 before masking on live -Inf lanes? No: finite Q*K^T + (-Inf) == -Inf (valid); if Q*K^T overflowed to
+      // +Inf/NaN on a live -Inf lane, isBadH2 before overwrite catches it, while finite Q*K^T is cleanly masked to -30000.f!
+      if (mInf != 0u) {
+        constexpr uint32_t kMaskLo = 0xf753u;  // -30000.0f in IEEE FP16 (exact finite sentinel < -5000)
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
+          const uint32_t b0 = (mInf >> (2 * i)) & 1u;
+          const uint32_t b1 = (mInf >> (2 * i + 1)) & 1u;
+          if (liveRow && (b0 | b1)) {
+            if (b0) {
+              const uint32_t lo = d[i] & 0xffffu;
+              if (((lo & 0x7fffu) > 0x7c00u) || (lo == 0x7c00u)) badBits = 1u;
+              d[i] = (d[i] & 0xffff0000u) | kMaskLo;
+            }
+            if (b1) {
+              const uint32_t hi = d[i] >> 16;
+              if (((hi & 0x7fffu) > 0x7c00u) || (hi == 0x7c00u)) badBits = 1u;
+              d[i] = (d[i] & 0x0000ffffu) | (kMaskLo << 16);
+            }
+          }
+        }
+      }
 
       __half2 hmx0 = *reinterpret_cast<__half2*>(&d[0]);
       __half2 hmx1 = *reinterpret_cast<__half2*>(&d[1]);
@@ -561,7 +613,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     spBuf[4] = 0u; spBuf[5] = 0u; spBuf[6] = 0u;
   }
 #else
-  (void)qU8; (void)kPtr; (void)biasWg; (void)badHead; (void)spBuf;
+  (void)qU8; (void)kPtr; (void)biasWg; (void)negInfMask; (void)badHead; (void)spBuf;
   (void)qLayout; (void)kT; (void)kvRg4; (void)H; (void)N; (void)tiles;
   (void)itemKind; (void)spDiag; (void)minKeep; (void)shKey; (void)shAll;
   (void)poolPct; (void)thrPct; (void)massFloor;
@@ -571,18 +623,23 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
 struct SoftWgState {
   bool inited = false;
   uint4* dBiasWg = nullptr;
+  uint32_t* dNegInfMask = nullptr;
   uint32_t* dBadHead = nullptr;
 
   bool ensureAlloc() {
     if (inited) return true;
-    const size_t biasBytes = 4u * 32u * 4u * 128u * 16u;  // 1 MiB (zero dProbBuf needed!)
+    const size_t biasBytes = 4u * 32u * 4u * 128u * 16u;  // 1 MiB
+    const size_t maskBytes = 4u * 32u * 128u * sizeof(uint32_t);  // 64 KiB
     auto fail = [&]() {
       if (dBiasWg) { cudaFree(dBiasWg); dBiasWg = nullptr; }
+      if (dNegInfMask) { cudaFree(dNegInfMask); dNegInfMask = nullptr; }
       if (dBadHead) { cudaFree(dBadHead); dBadHead = nullptr; }
       return false;
     };
     if (cudaMalloc(&dBiasWg, biasBytes) != cudaSuccess) return fail();
     if (cudaMemset(dBiasWg, 0, biasBytes) != cudaSuccess) return fail();
+    if (cudaMalloc(&dNegInfMask, maskBytes) != cudaSuccess) return fail();
+    if (cudaMemset(dNegInfMask, 0, maskBytes) != cudaSuccess) return fail();
     if (cudaMalloc(&dBadHead, 4 * sizeof(uint32_t)) != cudaSuccess) return fail();
     inited = true;
     return true;
@@ -628,22 +685,23 @@ extern "C" bool spSoftWgmmaSelect(
   const uint32_t* biasBadG = spBuf + 65568u + 4096u;
   const int effMinKeep = (minKeep > 3) ? minKeep : 3;
 
+  cudaMemsetAsync(st.dBadHead, 0, 4 * sizeof(uint32_t), stream);
   spsw::repackSmpToBiasWgK<<<dim3((unsigned)tiles, (unsigned)heads), 128, 0, stream>>>(
       static_cast<const half*>(smpPtr), biasBadG,
-      reinterpret_cast<uint32_t*>(st.dBiasWg), st.dBadHead, n, tiles);
+      reinterpret_cast<uint32_t*>(st.dBiasWg), st.dNegInfMask, st.dBadHead, n, tiles);
 
   const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
   if (is8) {
     spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-        qU8, kPtr, st.dBiasWg, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+        qU8, kPtr, st.dBiasWg, st.dNegInfMask, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
         itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
   } else if (kSpec) {
     spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-        qU8, kPtr, st.dBiasWg, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+        qU8, kPtr, st.dBiasWg, st.dNegInfMask, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
         itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
   } else {
     spsw::spSoftWgmma2WgFusedK<false, false><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-        qU8, kPtr, st.dBiasWg, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+        qU8, kPtr, st.dBiasWg, st.dNegInfMask, st.dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
         itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor);
   }
   return true;
