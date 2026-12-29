@@ -982,7 +982,7 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
-    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) {
+    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels()) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
@@ -1299,7 +1299,7 @@ static int foldMain(int argc, char** argv) {
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
-        const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
+        const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() &&
                                 t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
@@ -1402,7 +1402,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
+          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
@@ -1477,17 +1477,27 @@ static int foldMain(int argc, char** argv) {
               t.n, fl90::spModeEnv(), fl90::spLm64Env(),
               fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
       if (spTr >= 2 && fl90::SPARSE_CALLS) {
-        uint32_t hSp[16 + 4 * 32] = {};
+        uint32_t hHdr[16] = {};
         CK(cudaStreamSynchronize(STREAM));
-        CK(cudaMemcpy(hSp, fl90::spBufDev(), sizeof(hSp), cudaMemcpyDeviceToHost));
-        const uint32_t tilesT = hSp[2] <= 32u ? hSp[2] : 32u;
-        unsigned long long popSum = 0;
-        for (uint32_t hh = 0; hh < 4u; ++hh)
-          for (uint32_t qq = 0; qq < tilesT; ++qq)
-            popSum += (unsigned)__builtin_popcount(hSp[16u + hh * 32u + qq]);
-        const double avgKeep = tilesT ? (double)popSum / (4.0 * (double)tilesT) : 0.0;
-        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
-                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], avgKeep, tilesT,
+        CK(cudaMemcpy(hHdr, fl90::spBufDev(), sizeof(hHdr), cudaMemcpyDeviceToHost));
+        const uint32_t tilesT = hHdr[2] <= 32u ? hHdr[2] : 32u;
+        const uint32_t nRg = (hHdr[0] == 2u) ? (uint32_t)((t.n + 3) / 4) : 1u;
+        std::vector<uint32_t> hSp(16u + (size_t)nRg * 4u * 32u, 0u);
+        CK(cudaMemcpy(hSp.data(), fl90::spBufDev(), hSp.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        const uint32_t fullMT = (tilesT >= 32u) ? 0xffffffffu : ((1u << tilesT) - 1u);
+        unsigned long long popSum = 0, skipCnt = 0;
+        for (uint32_t rg = 0; rg < nRg; ++rg)
+          for (uint32_t hh = 0; hh < 4u; ++hh)
+            for (uint32_t qq = 0; qq < tilesT; ++qq) {
+              const uint32_t w = hSp[16u + (rg * 4u + hh) * 32u + qq];
+              popSum += (unsigned)__builtin_popcount(w);
+              if ((w & fullMT) != fullMT) ++skipCnt;
+            }
+        const double den = tilesT ? (double)nRg * 4.0 * (double)tilesT : 1.0;
+        const double avgKeep = tilesT ? (double)popSum / den : 0.0;
+        const double skipPct = tilesT ? (double)skipCnt * 100.0 / den : 0.0;
+        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u rg=%u avgKeep=%.2f/%u skip=%.1f%% h0q0=%08x h0qL=%08x\n",
+                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], nRg, avgKeep, tilesT, skipPct,
                 hSp[16], tilesT ? hSp[16u + tilesT - 1u] : 0u);
         if (spTr >= 3) {
           for (uint32_t hh = 0; hh < 4u; ++hh) {
