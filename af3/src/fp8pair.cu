@@ -171,10 +171,10 @@ __device__ __forceinline__ float wsum32(float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   return v;
 }
-__device__ __forceinline__ uint32_t isBadH2(uint32_t u) {
+__device__ __forceinline__ uint32_t isBadH2(uint32_t u, uint32_t m2) {
   const uint32_t lo = u & 0xffffu, hi = u >> 16;
-  return ((lo & 0x7fffu) > 0x7c00u) | (lo == 0x7c00u) |
-         ((hi & 0x7fffu) > 0x7c00u) | (hi == 0x7c00u);
+  return ((lo & 0x7fffu) > 0x7c00u) | (lo == 0x7c00u) | ((lo == 0xfc00u) & ((m2 & 1u) == 0u)) |
+         ((hi & 0x7fffu) > 0x7c00u) | (hi == 0x7c00u) | ((hi == 0xfc00u) & ((m2 & 2u) == 0u));
 }
 #endif  // SPSW_SM90
 
@@ -440,12 +440,12 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
 
       __half2 hmx0 = *reinterpret_cast<__half2*>(&d[0]);
       __half2 hmx1 = *reinterpret_cast<__half2*>(&d[1]);
-      if (m0 < rowsQ) badBits |= isBadH2(d[0]);
-      if (m1 < rowsQ) badBits |= isBadH2(d[1]);
+      if (m0 < rowsQ) badBits |= isBadH2(d[0], mInf & 3u);
+      if (m1 < rowsQ) badBits |= isBadH2(d[1], (mInf >> 2) & 3u);
 #pragma unroll
       for (int n8 = 1; n8 < 8; ++n8) {
-        if (m0 < rowsQ) badBits |= isBadH2(d[2 * n8]);
-        if (m1 < rowsQ) badBits |= isBadH2(d[2 * n8 + 1]);
+        if (m0 < rowsQ) badBits |= isBadH2(d[2 * n8],     (mInf >> (4 * n8)) & 3u);
+        if (m1 < rowsQ) badBits |= isBadH2(d[2 * n8 + 1], (mInf >> (4 * n8 + 2)) & 3u);
         hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
         hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
       }
