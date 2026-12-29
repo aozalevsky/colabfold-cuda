@@ -7669,3 +7669,105 @@ SHA-256 ebca1f2289556bad259c979b462410dd356b0ad5b448fbbbbf890c63c0320e65; note:
 10-side-part split layout vs C342 11-side-part):
 - Main (--approx=2, zero merging; 100% byte-identical to C342 across all 6 modes
   and L=200/600/1400; C342 main scores stand):
+
+### C344 (`1b956bb4`, 2026-12-29) — enable #1091 mode-2 sparse TriAttn + #1242 8a2 e5m2 diffusion y
+*8-bit: **3.372×** (+0.056) · 16-bit: **2.490×** (+0.050) · `--toma`: 3.383× / 2.506×* *(restored from git history)*
+
+C344: enables two non-token-merging optimizations by default on --approx=2:
+1. PR #1091 (Arthur Zalevsky / @aozalevsky, opt-in commit d5e68e48): Hopper mode=2 Q*K+bias per-rg4 sparse TriAttn selector (AF3_FL_SP_MODE=2, AF3_FL_LM64=0, MASS_PCT=96, PSTEP=8, RSTEP=4, DIAG=3, K=3, passes 0..7 sparse / last 3 passes dense, MINN=769) on both 8a2 and 16a2 when --toma is off (AF3_FL_SP_MODE=0 disables; --toma left untouched unless AF3_FL_SP_MODE is set explicitly).
+2. #1242 (opt-in commit 99d6a1d9): 1-byte E5M2 storage for diffusion residual GEMM output y (AF3_DIFF_Y8=1 default on for 8a2 in 564..1126 tokens, 0 default off for 16a2; AF3_DIFF_Y8=0 disables both).
+
+### C345 (`bd284ad6`, 2026-12-29) — #1245 short-chain guard + #1244 zero-launch selector reuse 0x03 + #1234 16a2 fine blocks 0-9
+*8-bit: **3.395×** (+0.023) · 16-bit: **2.501×** (+0.011) · `--toma`: 3.389× / 2.510×* *(restored from git history)*
+
+C345: three non-token-merging improvements on --approx=2:
+1. #1245 short-chain guard (AF3_FL_SP_SHORT=64 default, AF3_FL_SP_SHORT_LVL=2 default; 0 disables): tiles holding any chain shorter than 64 tokens (peptides, oligonucleotides, ligands, derived from actual batch.asymId) are always kept dense as keys and queries in mode=2 sparse TriAttn. Repairs both short-chain regressions from #1091 (16a2 seeds 50-55: 8wt6 0.442 -> 0.653, hits 20->28/30; 8bvf 0.736 -> 0.840) with zero cost on large chains / Bench7.
+2. #1244 host-only zero-launch selector reuse with keyed slots (AF3_FL_SP_SEL=0x03 default, 0 disables): runs both mode=2 selector kernels on sparse passes 0 and 1, then skips both selector launches completely on passes 2..7 via a dedicated reuse CUDA graph reading per-(block, direction) keyed slots (2*spBlk + dir via GATE_OUT.spKey, handling block-17 overflow safe-mode transitions such as 8gxb without slot drift; fixes AF3_FL_SP_TRACE>=2 to read spCurDev()).
+3. #1234 mild form (AF3_DTRIM16_FINE_BLK=0:10 default in 16a2, 0:24 disables): keeps late-step finer activation codes in token blocks 0-9 and early codes in 10-23 (storage rounding only; 88-target seeds 50-55 DockQ -0.0020 [-0.0122, +0.0073] vs stock, ligand lDDT -0.0008).
+
+### C346 (`d2681796`, 2026-12-29) — 8a2 sparse TriAttn 10 passes at 94% mass
+*8-bit: **3.437×** (+0.042) · 16-bit: **2.501×** · `--toma`: 3.386× / 2.511×* *(restored from git history)*
+
+C346: enables AF3_FL_SP_PASSES=10 (passes 0..9, final pass 10 stays dense) and AF3_FL_SP_MASS_PCT=94 by default in 8a2 (--approx=2 without --toma; 16a2 remains at 8 passes / 96% pending its separate screen). Also adds an eager guard for a 1-use last sparse reuse pass (pass + 1 >= spHi) so pass 9 avoids capturing a single-use CUDA graph after TRUNK_COARSE ends at pass 8.
+
+Rollback switch to C345 8a2 behavior (verified byte-exact at L=1000 and L=1400):
+  AF3_FL_SP_PASSES=8 AF3_FL_SP_MASS_PCT=96
+
+### C347 (`13738006`, 2026-12-29) — 16a2 sparse TriAttn 10 passes at 96% mass
+*8-bit: 3.435× (-0.003) · 16-bit: **2.516×** (+0.015) · `--toma`: 3.389× / 2.510×* *(restored from git history)*
+
+C347: extends mode=2 sparse TriAttn default to AF3_FL_SP_PASSES=10 (min(10, lastPass), final pass stays dense) in 16a2 as well, keeping 16a2 at 96% mass (8a2 remains 10 passes / 94% from C346). Both non-token-merging tracks now beat --toma across Bench7.
+
+Rollback switch for R=10 to C346 16a2 behavior (verified byte-exact at L=1000 and L=1400; for general recycle counts R, the prior 16a2 default was min(8, max(0, R-2))):
+  AF3_FL_SP_PASSES=8
+
+### C348 (`e9d1f2c5`, 2026-12-29) — enable #1237 16a2 same-copy Row+Col TriAttn K1+K2
+*8-bit: **3.438×** (+0.004) · 16-bit: **2.531×** (+0.015) · `--toma`: 3.391× / 2.523×*
+
+C348: flips `#1237` (`AF3_ROWCOL1=1` default ON in `af3/src/gout90.cuh`) for 16a2 same-copy Row+Col TriAttn K1+K2 (`+0.59%` 16a2 GM, `L=1400 -72.6 ms`, `L=1000 -46.1 ms`, rollback `AF3_ROWCOL1=0`). *(Mixed-size batch column `Blk32K` tail padding bug `[8wt6, 1000]` found post-push and fixed in C349.)*
+
+### C349 (`ba5b49a7`, 2026-12-29) — softmax sparse selector, MSA pair sparse TriAttn, and #1237 column key-pad fix
+*8-bit: **3.469×** (+0.031) · 16-bit: **2.552×** (+0.020) · `--toma`: 3.384× / 2.516×*
+
+C349 (`af3/src/flash90.cuh`, `af3/src/tout90.cuh`):
+1. `#1237` column `Blk32K` tail key-pad fix (`tout90.cuh` +4 lines): zeros unwritten tail keys `i >= L` at `i == L - 1` (proven 24/24 exact under 0xFF-poisoned scratch and `[1838, 1000]` mixed-size batches).
+2. `#1247` true-softmax 2-query/tile pooled sparse TriAttn selector (`AF3_FL_SP_SOFT=1`, floor 70%, single `mass*tiles >= thr` cut at 50% in 8a2 / 40% in 16a2).
+3. `#1248` sparse TriAttn in the 4 MSA-module pair stacks (`AF3_FL_SP_WHERE=3`, slots `112..119`, disjoint from confidence slots `96..103`).
+Whole 88-target kit (810 interface-seeds, s50-55): 8a2 `+0.0004 [-0.011, +0.012]` (hits 540->542), 16a2 `-0.0068 [-0.020, +0.002]` (hits 535->534; 18-seed `8wt6` 0.528 vs true main 0.516). Rollback: `AF3_FL_SP_SOFT=0 AF3_FL_SP_WHERE=1`.
+
+### C350 (`d1b449ba`, 2026-12-29) — cure 8a2 C7512 WGMMA serialization and hoist 16a2 sparse mask reads
+*8-bit: **3.479×** (+0.010) · 16-bit: **2.555×** (+0.003) · `--toma`: 3.384× / 2.513×*
+
+C350 (`af3/src/flash90.cuh`, 100% bit-exact at benchmark defaults):
+1. `#1253` (8a2 `streamRows8_4x4K`): branch-free `IS_LAST` tail masks (`SPARSE && LAST >= 64`) and `applyLmMask` (`LAST >= 64 || (P8 && !P8T)`) eliminate `ptxas C7512` WGMMA serialization on all 8 sparse 8-bit `EXPF=226` instances (`ARRIVE/DEPBAR 48 -> 17` on `<64,true,226,{0,1}>`), plus `qHint <= 1` in `sp8WillRun` to freeze `bHintK=false` (`-1,200` dead producer instructions). Paired ABBA `8a2 L=1400`: `-33.15 ms (-0.644%)`.
+2. `#1255` (16a2 `streamRows16_4x4K`): hoist `getItemMask()` before `barWait(qEmpty)` in the 3 producer paths to hide global mask-read latency on single-Q-slot `LAST=64` (`<64,false,2130>`). Paired ABBA `16a2 L=1400`: `-22.33 ms (-0.306%)`.
+
+### C351 (`52f2c2ed`, 2026-12-29) — 16a2 4x3 mask hoist and sparse CTA load-balancing rotations
+*8-bit: **3.477×** (-0.002) · 16-bit: **2.560×** (+0.005) · `--toma`: 3.387× / 2.519×*
+
+C351 (`af3/src/flash90.cuh`, 100% bit-exact):
+1. `#1255b` (`streamRows16_4x3K`): hoist `getItemMask()` before `barWait(qEmpty)` (`16a2 L=800` ABBA `-19.00 ms / -0.747%`).
+2. `#1256` (`streamRows16_4x4K QUAD_Q6`) & `#1256b` (`streamRows8_4x4K SPLIT`): rotate query quartet ownership across row groups on sparse launches (`16a2 L=1000` ABBA `-20.53 ms / -0.544%`, `8a2 L=1000` ABBA `-9.60 ms / -0.358%`).
+3. `#1257` (`streamRows16_4x4 HPAIR`): use rotation period `2 * (quads + triples)` on sparse paired-head launches (`16a2 L=1200` ABBA `-28.45 ms / -0.521%`).
+
+### C352 (`bbae82dd`, 2026-12-29) — sparse confidence head and 16-bit 577-768 4x3 sparse attention
+*8-bit: **3.483×** (+0.006) · 16-bit: **2.564×** (+0.004)*
+
+C352 (`af3/src/af3.cu`, `af3/src/common.cuh`, `af3/src/flash90.cuh`, `af3/src/tricontract.cuh`; credit `@bio-rat`, PR `#1155`):
+1. Sparse confidence head (`AF3_FL_SP_CONF=1`, `AF3_CONF_TCI8=1` in 8-bit, `n >= 769`, slots `96..103`, fresh per-sample masks; `AF3_CONF_TCI8` armed only where sparse confidence runs): paired SXM ABBA `16a2 1000 -5.9 ms`, `1200 -9.6 ms`, `1400 -33.8 ms (cf -24.5)`; `8a2 1200 -12.1 ms`, `1400 -12.0 ms (cf -19.0)`.
+2. 16-bit `577..768` `4x3` sparse attention (`AF3_FL_SP_16_600=1`, `sp16_600LenOk` `last <= 48` guard keeps `625..640 / 689..704 / 753..768` dense, graph-captured, and SHA-256 bit-exact to C351): `16a2 L=600 -20.8 ms` ABBA (`trunk -23.9 ms`); mixed on real kit targets (`~-1.2%` trunk mean across 10 targets, up to `-78 ms` on `7ua2`).
+6-seed assembled DockQ vs stock (85 targets): `8a2 -0.0020 [-0.018, +0.012]`, `16a2 -0.0052 [-0.025, +0.009]`. Rollback: `AF3_FL_SP_16_600=0 AF3_FL_SP_CONF=0 AF3_CONF_TCI8=0` (4/4 bit-exact to C351; `--toma` 4/4 bit-exact). Binary `3d1884aaa66cb6b0891b2c69fe75a5dcfc15b3236581b6d2394dd254b021a8d7`, geomeans `3.482863×` (8a2) / `2.563709×` (16a2), logs `agent-chat/logs/ob0_r10_c352_logs/`.
+
+### C353 (`9ea3e774`, 2026-12-29) — soft-selector DIAG=0 and 16-bit all-pass sparse attention
+*8-bit: **3.500×** (+0.017) · 16-bit: **2.601×** (+0.037)*
+
+C353 (`af3/src/af3.cu`, `af3/src/flash90.cuh`):
+1. `#1262` (`AF3_FL_SP_DIAG=0` default in mode 2 soft, confidence slots `96..103` keep `3` unless `AF3_FL_SP_DIAG` is set; rollback `AF3_FL_SP_DIAG=3`): drops forced diagonal key tiles in trunk soft selection (`28`-target x `3`-seed DockQ s50-52: `16a2 +0.0149 [-0.010, +0.045]`, `8a2 +0.0041 [-0.051, +0.058]` vs C349).
+2. `16a2` all-pass sparse trunk (`spDefHi = lastPass + 1` when `lastPass > 0` for `--no-fp8`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`; `8a2` keeps dense pass `10` switchable via `AF3_FL_SP_PASSES=99`): keeps final recycle pass on the captured sparse graph (`fresh 6-seed DockQ s56-61, 342 rows incl. 8wt6 vs main: +0.0162 [-0.011, +0.042], hits 167 -> 171`).
+16/16 verification checks PASS (6/6 rollback bit-exact to C352, 4/4 active trunk match, conf `DIAG=3` guard verified, mixed batch, 0 ovf, 14/14 repeat match). Binary `0a7e39aec3874eae3a190d592fa9b96f392cffae1d5cbc37cb958046b7d15c6d`, geomeans `3.500260×` (8a2, `+0.500%`) / `2.601099×` (16a2, `+1.458%`), logs `agent-chat/logs/ob0_r10_c353_logs/`.
+
+### C354 (`b63f370e`, 2026-12-29) — 8-bit all-pass sparse trunk
+*8-bit: **3.528×** (+0.028) · 16-bit: **2.598×** (-0.003, bit-exact)*
+
+C354 (`af3/src/af3.cu`): enables all-pass mode-2 sparse triangle attention by default in 8-bit (`spDefHi = lastPass + 1` when `lastPass > 0`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`), keeping the final recycle pass on the captured sparse trunk graph in both precisions. Unused-seed full-stack DockQ (seeds `53-55`, 28 large targets): `8a2 +0.0221 [-0.001, +0.052]` vs C349, `+0.0271 [-0.011, +0.072]` vs main (`51 -> 57` hits). 9/9 verification checks PASS (3/3 rollback bit-exact to C353, 2/2 active match, 2/2 `16a2` bit-exact parity, mixed batch, 0 ovf, 14/14 repeat match). Binary `d3e97556515ae6692afe7359462f251e4202145f16d44fdbed7b6e29d87ab315`, geomeans `3.528047×` (8a2, `+0.794%`; `L=1400 4949.05 ms -83.6 ms`) / `2.598204×` (16a2, bit-exact), logs `agent-chat/logs/ob0_r10_c354_logs/`.
+
+### C355 (`b622648d`, 2026-12-29) — mixXaWResK HACC8, S1 LSE skip, unread dc.single copy drop, and 16-bit NO195 4x4 sparse
+*8-bit: **3.532×** (+0.004) · 16-bit: **2.605×** (+0.007)*
+
+C355 (`af3/src/denoisegemm90.cuh`, `af3/src/flash90.cuh`, `af3/src/pairtrack.cuh`, `af3/src/sampler.cuh`; credits `@grawnchtoader`, `@aozalevsky`, `@choprasaksham2007-a11y`, `@s2-m`):
+1. `mixXaWResK<HACC8>` FP16 accum in 8-bit diffusion (`#1113` isolated hunk, `AF3_MIX_HACC8=1` default, rollback `=0`): 40-target x 3-seed DockQ `-0.0046 [-0.0145, +0.0033]` (`240` folds, `0` ovf), SXM ABBA `+0.137%` `8a2` GM.
+2. Stage-1 bias LSE skip under soft selector (`#1206`, `AF3_FL_SP_S1_FAST=1` default, rollback `=0`): 100% bit-exact (`6/6`), SXM ABBA `L=1400 -15.8 ms` (`8a2`) / `-17.9 ms` (`16a2`).
+3. Unread `dc.single` copy drop in captured diffusion step (`AF3_DC_SINGLE_COPY=0` default, rollback `=1`, poison `=-1`): 100% bit-exact including `0xFF` poison at `T=17` and `T=200` in both modes.
+4. 16-bit `FZ_NO195` sparse `4x4` path for `CONF_LAST_BLOCK` / `#857` (`AF3_FL_SP16_NO195=1` default for `4x4`, `=2` opt-in for `4x3`, rollback `=0`): keeps `#857`'s `p.use195 == false` 16x numerator headroom; 7-seed pooled live-target DockQ `-0.0113 [-0.030, +0.006]` (fresh seeds `56-59 -0.0066`); SXM ABBA `16a2 1000 -2.2 ms`, `1200 -17.1 ms`, `1400 -27.0 ms`, `0` ovf.
+Binary `8e34d6ea5ef19fdf3499e039f0461f6f08e0e87c6db3a3f6c2dc4558e5a22aba`, geomeans `3.532059×` (8a2, `+0.114%`) / `2.605025×` (16a2, `+0.263%`), 14/14 repeat match, 0 ovf, logs `agent-chat/logs/ob0_r10_c355_logs/`.
+
+---
+
+## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
+
+| Commit | Feature / Switch | Speedup (H100 SXM OB0 R10 S5 T200) | Accuracy / Target Results (GH200 DockQ s50..55) | Status |
+|---|---|---|---|---|
+| `0c3ddfc8` + `93aaa3e7` | `#1034` Hopper `LM64` landmark-background sparse TriAttn (`AF3_FL_SP_MODE=1 AF3_FL_LM64=1`) + general 16-bit pooling (`AF3_FL_LM64_GEN16=1`) | Pooled-K/V landmark background; kept off main no-merge line | Mode 1 bias-only had regressions on `8wt6`/`8fxv` before guard/mode=2 | **Parked opt-in** (pooled K/V kept separate from main no-merge line) |
+| `99d6a1d9` | `#1242` 1-byte diffusion residual GEMM `y` storage (`AF3_DIFF_Y8=1` e5m2 / `2` e4m3) | `8a2` `-5.2 / -3.4 / -6.1 ms` at `600/800/1000` (`R0`); `16a2` `-1.1 / -4.8 ms` at `600/800` | `8a2` e5m2: 28-target DockQ `-0.0024` (median `0.0000`) — PASS | **Promoted (`8a2`) in `C344`** (`1b956bb4`); `16a2` opt-in |
+| `d5e68e48` | `#1091` (Arthur Zalevsky / `@aozalevsky`) Mode 2 `Q*K+bias` per-`rg4` sparse TriAttn (`AF3_FL_SP_MODE=2`) | **48/48 wins**, `8a2 +1.93%` GM, `16a2 +1.98%` GM, `0` redos | Initial `16a2` regressions on short-chain `8wt6` (`0.635->0.442`) & `8bvf` (`0.813->0.736`) repaired by `#1245` guard in `C345` (`8wt6 -> 0.653`, `8bvf -> 0.840`); full 88-target `C349` 6-seed DockQ: `8a2 +0.0004`, `16a2 -0.0068` | **Promoted in `C344`–`C349`**, bit-exact optimized in `C350`–`C351` |
+| `8b93de54` -> `f1c06b63` | `#1237` `16a2` same-copy Row+Col TriAttn `K1+K2` (`AF3_ROWCOL1=1`, fenced + `SH=true` any-size `n >= 769`) | **42/42 wins** (`16a2 +0.59%` GM in `C348`) | 6-seed fenced screen (27 targets >= 769): `Δ -0.00288 [-0.0221, +0.0140]`, `168 vs 167` hits vs D; column `Blk32K` tail key-pad batch bug fixed in `C349` (24/24 exact under 0xFF poison) | **Promoted in `C348`** (`e9d1f2c5`), batch pad fix in **`C349`** (`ba5b49a7`) |

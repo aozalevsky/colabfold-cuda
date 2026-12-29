@@ -386,7 +386,7 @@ struct RowCol {
   const half* Wout = nullptr;
 };
 inline LF_TLS RowCol ROWCOL;
-inline bool rowColEnv() { static const bool on = getenv("AF3_ROWCOL1") && atoi(getenv("AF3_ROWCOL1")) != 0; return on && lfmath::allowApprox2(); }
+inline bool rowColEnv() { static const bool on = !(getenv("AF3_ROWCOL1") && !atoi(getenv("AF3_ROWCOL1"))); return on && lfmath::allowApprox2(); }
 // (#976 Step 2, AF3_GT_TIN=1: fuse PairTransition(block k) -> TriIn_Outgoing(block k+1) + inline LNH(block k))
 struct FuseTin8 {
   bool want = false, done = false;

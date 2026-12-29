@@ -592,7 +592,8 @@ inline void triP8BeginFold(bool eligible, int lastPass = 99, int n = 0) {
   CK(cudaMemsetAsync(st.dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float), STREAM));
   tci8::beginFold(true, lastPass, n);
 }
-inline void triP8BeginConf(bool eligible, int n) {
+inline int confTci8Env() { static const int v = getenv("AF3_CONF_TCI8") ? atoi(getenv("AF3_CONF_TCI8")) : 1; return v; }
+inline void triP8BeginConf(bool eligible, int n, int lastPass = 0) {
   auto& st = triP8();
   for (int i = 0; i < 16; ++i) st.pass0Ran[i] = false;
   if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; tci8::beginFold(false, 0, n); return; }
@@ -600,7 +601,7 @@ inline void triP8BeginConf(bool eligible, int n) {
   st.pass = 0;
   st.inTrunk = true;
   CK(cudaMemsetAsync(st.dAmax, 0, 16 * sizeof(float), STREAM));
-  tci8::beginFold(false, 0, n);
+  tci8::beginFold(confTci8Env() > 0 && lastPass >= 2, lastPass, n);
 }
 inline void triP8EndFold() { tci8::endFold(); triP8().inTrunk = false; }
 inline void triP8OnPass(int pass) {

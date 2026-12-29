@@ -2031,6 +2031,7 @@ static int foldMain(int argc, char** argv) {
       bool wantSpReuse = false;
       bool wantSpSel = true;
       int remSpSel = 0;
+      int spHi = 0;
       {
         const auto cr = trunkCoarseRange();
         const int hiEff = (cr.second > cr.first) ? std::min(cr.second, std::max(0, lastPass + 1 - (11 - cr.second))) : 0;
@@ -2055,12 +2056,13 @@ static int foldMain(int argc, char** argv) {
         const int spMode = fl90::spModeEnv();
         const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
-                                t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
+                                fl90::spLenOk(t.n, fp8TriHopper()) && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
-        const int spDefHi = (spMode == 2) ? std::min(8, std::max(0, lastPass + 1 - 3))
-                                          : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
-        const int spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
+        const int spDefHi = (spMode == 2)
+            ? (lastPass > 0 ? (lastPass + 1) : 0)
+            : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
+        spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
         const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
@@ -2225,8 +2227,9 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!activeGraph && pass == 1 && tci8::measuring()) ||
           (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
+          (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
+          (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
           (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
@@ -3172,10 +3175,28 @@ static int foldMain(int argc, char** argv) {
                                 !M.flag("trunk.dialect.reembedConfidencePair") &&
                                 !M.flag("trunk.dialect.chaiConfidence") &&
                                 TRUNK_PAIR16 && CONF_HALF;
-      if (useConfP8) triP8BeginConf(true, t.n);
+      const bool wantConfSp = fl90::spConfEnv() > 0 && spAllowedByMode && !sharded(t) && (fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) &&
+                              fl90::spLm64Env() <= 0 && fast && hopperKernels() && lfmath::allowApprox2() &&
+                              !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && TRUNK_PAIR16 && CONF_HALF &&
+                              nConfBlocks == t.n && t.n >= fl90::spConfMinNEnv() && t.n <= fl90::flFastMax(!proc().noFp8);
+      if (useConfP8) triP8BeginConf(true, t.n, wantConfSp ? (int)cn - 1 : 0);     // (AF3_CONF_TCI8 only where the sparse confidence head runs)
+      const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
+      if (wantConfSp) {
+        (void)fl90::spBufDev();
+        if (fl90::spReuse()) {
+          (void)fl90::spSlotBase();
+          for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
+            fl90::SP_CHOSEN[si] = false;
+        }
+        fl90::SPARSE_PASS = true;
+      }
       cudaGraphExec_t confGraph = nullptr;
       bool confGraphFailed = false;
       for (int k = 0; k < (int)cn; ++k) {
+        if (wantConfSp) {
+          fl90::SPARSE_SELECT_PASS = true;   // (before the reset, which may read it) fresh per-sample masks [0..cn-1] for independent 3D poses (eager == graph)
+          fl90::spPassReset();
+        }
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;
         for (int r = 0; r < nD; ++r) {
@@ -3192,7 +3213,8 @@ static int foldMain(int argc, char** argv) {
         const bool last = c0 + k + 1 == runs.size();
         const bool consumeHere = !useConfGraph && last && lastGroup;
         if (useConfGraph && k == 0) SCRATCH_ASKED.clear();
-        if (useConfGraph && k >= 1 && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
+        const int confCapK = (useConfP8 && tci8::measuring()) ? 2 : 1;
+        if (useConfGraph && k >= confCapK && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
           cudaGraph_t cg;
           CONF_DEFER = &confSlots[k];
           CONF_GRAPH_SKIP_D2H = true;
@@ -3227,6 +3249,14 @@ static int foldMain(int argc, char** argv) {
         finishSampleHost(k);
       }
       if (confGraph) { CK(cudaGraphExecDestroy(confGraph)); confGraph = nullptr; }
+      if (wantConfSp) {
+        fl90::SPARSE_PASS = false;
+        fl90::SPARSE_SELECT_PASS = true;
+        if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
+          fprintf(stderr, "[FL_SP_CONF_TRACE] n=%d conf_sp_calls=%u conf_tci8=%d\n",
+                  t.n, fl90::SPARSE_CALLS - confSpCalls0, (int)(useConfP8 && confTci8Env() > 0));
+        }
+      }
       if (useConfGraph) releaseConcatCopies();
       if (useConfP8) triP8EndFold();
       CK(cudaEventSynchronize(confSlots[cn - 1].ev));

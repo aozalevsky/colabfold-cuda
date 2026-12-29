@@ -1059,7 +1059,9 @@ __device__ __forceinline__ void chainRS128h_tgb(uint32_t (&acc)[32], const uint3
 }
 #endif
 
-template <int P8, bool KVRND>
+// (claude #1237, SH = the short forms: 400 / 600 and every length whose readers take K / V from the plain f16 slots, 1,024 B a pair
+//  [Q | K | V | -], and the e4m3 Q from the slot's first 128 B. mk8t_row then holds that plane's 3-D map, col_q8 the column plane.)
+template <int P8, bool KVRND, bool SH = false>
 __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_constant__ ParamsTGB16_3 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -1127,6 +1129,35 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
   const uint32_t vsCH = packH(vsCEff, vsCEff);
   const bool scaleVR = (vsREff != 1.f), scaleVC = (vsCEff != 1.f);
   uint32_t amaxB = 0u;
+
+  // (where stmatrix m8 of a K / V tile goes: four head blocks of 64 rows x 64 B, 64 B swizzle; SH: two halves of 64 rows x 128 B, 128 B swizzle)
+  auto kvAt = [&](uint32_t sRb, uint32_t sSw, uint32_t sHi, int m8, uint32_t ch) __attribute__((always_inline)) -> uint32_t {
+    if constexpr (SH) {
+      const uint32_t r = (uint32_t)(16 * wiw + (lane & 15));
+      return sBu + r * 128u + (uint32_t)(m8 >> 2) * 8192u + ((((uint32_t)(2 * (m8 & 3)) + sHi) ^ (r & 7u)) << 4);
+    } else return sRb + (uint32_t)(m8 >> 1) * 4096u + ((ch ^ sSw) << 4);
+  };
+  auto rowKv = [&](int blk, int j0, int i) __attribute__((always_inline)) {
+    if constexpr (SH) {
+      asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                   :: "l"(&p.mk8t_row), "r"(sBu), "r"(blk * 128), "r"(j0), "r"(i) : "memory");
+      asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                   :: "l"(&p.mk8t_row), "r"(sBu + 8192u), "r"(blk * 128 + 64), "r"(j0), "r"(i) : "memory");
+    } else
+      asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                   :: "l"(&p.mk8t_row), "r"(sBu), "r"(0), "r"(0), "r"(8 * (j0 / 64) + 2 * (i & 3) + (blk - 1)), "r"(i & ~3) : "memory");
+  };
+  auto colKvShort = [&](int blk, int j0, int i) __attribute__((always_inline)) {   // (SH: a pair's 256 B from eight times 16 lanes)
+    const int tw = tid & 127, c = tw & 15, rBase = tw >> 4;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const int r = rBase + 8 * s, j = j0 + r;
+      if (j < p.L) {
+        const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)(c >> 3) * 8192u + (uint32_t)r * 128u + (((uint32_t)(c & 7) ^ (uint32_t)(r & 7)) << 4));
+        stGlobalWbV4_tgb(p.col_q8 + ((size_t)j * p.L + (size_t)i) * 1024u + (size_t)blk * 256u + (size_t)c * 16u, v);
+      }
+    }
+  };
 
   barWait(wBarRes, 0);
   PDL_WAIT();
@@ -1217,6 +1248,7 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           }
           if constexpr (P8 == 1) amaxAccumBf16(amaxB, fa);
         }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads of a TMA-fed tile end before its next load: proxy-fence-before-release)
         barSync(1 + wg);
         const int tNxt = first + (k + 1) * stride;
         if (issuer && tNxt < p.tiles) {
@@ -1432,13 +1464,12 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
         uint32_t w0 = acc[4 * m8 + 0], w1 = acc[4 * m8 + 1], w2 = acc[4 * m8 + 2], w3 = acc[4 * m8 + 3];
         if constexpr (KVRND) { w0 &= 0xffc0ffc0u; w1 &= 0xffc0ffc0u; w2 &= 0xffc0ffc0u; w3 &= 0xffc0ffc0u; }
         asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(sRb + (uint32_t)(m8 >> 1) * 4096u + ((ch ^ sSw) << 4)), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+                     :: "r"(kvAt(sRb, sSw, sHi, m8, ch)), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
-        asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                     :: "l"(&p.mk8t_row), "r"(sBu), "r"(0), "r"(0), "r"(8 * (j0 / 64) + 2 * (i & 3)), "r"(i & ~3) : "memory");
+        rowKv(1, j0, i);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     }
@@ -1462,15 +1493,14 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       for (int m8 = 0; m8 < 8; ++m8) {
         const uint32_t ch = (uint32_t)(2 * (m8 & 1)) + sHi;
         asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(sRb + (uint32_t)(m8 >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                     :: "r"(kvAt(sRb, sSw, sHi, m8, ch)),
                         "r"(xfV(acc[4 * m8 + 0])), "r"(xfV(acc[4 * m8 + 1])),
                         "r"(xfV(acc[4 * m8 + 2])), "r"(xfV(acc[4 * m8 + 3])) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
-        asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                     :: "l"(&p.mk8t_row), "r"(sBu), "r"(0), "r"(0), "r"(8 * (j0 / 64) + 2 * (i & 3) + 1), "r"(i & ~3) : "memory");
+        rowKv(2, j0, i);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     }
@@ -1519,7 +1549,7 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const int rIdx = rBase + 16 * s, j = j0 + rIdx;
           if (j < p.L) {
             const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)rIdx * 128u + (uint32_t)off16 * 16u);
-            stGlobalWbV4_tgb(p.col_q8 + ((size_t)j * p.L + (size_t)i) * 128u + (size_t)off16 * 16u, v);
+            stGlobalWbV4_tgb(p.col_q8 + ((size_t)j * p.L + (size_t)i) * (SH ? 1024u : 128u) + (size_t)off16 * 16u, v);
           }
         }
       }
@@ -1540,9 +1570,11 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
         uint32_t w0 = acc[4 * m8 + 0], w1 = acc[4 * m8 + 1], w2 = acc[4 * m8 + 2], w3 = acc[4 * m8 + 3];
         if constexpr (KVRND) { w0 &= 0xffc0ffc0u; w1 &= 0xffc0ffc0u; w2 &= 0xffc0ffc0u; w3 &= 0xffc0ffc0u; }
         asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(sRb + (uint32_t)(m8 >> 1) * 4096u + ((ch ^ sSw) << 4)), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+                     :: "r"(kvAt(sRb, sSw, sHi, m8, ch)), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
       }
       barSync(1 + wg);
+      if constexpr (SH) colKvShort(1, j0, i);
+      else {
       const int tw = tid & 127;
       const int off16 = tw & 3, h = (tw >> 2) & 3, rBase = (tw >> 4) & 7;
       const int kt = i >> 6, kin = i & 63;
@@ -1556,7 +1588,10 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
+          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
+            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
+      }
       }
       barSync(1 + wg);
     }
@@ -1580,11 +1615,13 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       for (int m8 = 0; m8 < 8; ++m8) {
         const uint32_t ch = (uint32_t)(2 * (m8 & 1)) + sHi;
         asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(sRb + (uint32_t)(m8 >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                     :: "r"(kvAt(sRb, sSw, sHi, m8, ch)),
                         "r"(xfV(acc[4 * m8 + 0])), "r"(xfV(acc[4 * m8 + 1])),
                         "r"(xfV(acc[4 * m8 + 2])), "r"(xfV(acc[4 * m8 + 3])) : "memory");
       }
       barSync(1 + wg);
+      if constexpr (SH) colKvShort(2, j0, i);
+      else {
       const int tw = tid & 127;
       const int off16 = tw & 3, h = (tw >> 2) & 3, rBase = (tw >> 4) & 7;
       const int kt = i >> 6, kin = i & 63;
@@ -1598,8 +1635,12 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
+          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
+            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
       }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       const int tNxt = first + (k + 1) * stride;
       if (issuer && tNxt < p.tiles) {
@@ -1615,13 +1656,13 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
 #endif
 }
 
-template <int P8, bool KVRND>
+template <int P8, bool KVRND, bool SH = false>
 inline void launchTgb16One(const ParamsTGB16_3& p, int sms, const char* name) {
   static LF_TLS bool attr = false;
   constexpr size_t SM = (size_t)LayTGB16_3<P8>::SMEM;
-  if (!attr) { smemAttrNamed((toutGinBoth90K_16_3WG<P8, KVRND>), SM, name); attr = true; }
+  if (!attr) { smemAttrNamed((toutGinBoth90K_16_3WG<P8, KVRND, SH>), SM, name); attr = true; }
   const unsigned grid = (unsigned)std::min((p.tiles + 2) / 3, sms);
-  trunkPdlLaunch<1>((toutGinBoth90K_16_3WG<P8, KVRND>), dim3(grid), dim3(384), SM, p);
+  trunkPdlLaunch<1>((toutGinBoth90K_16_3WG<P8, KVRND, SH>), dim3(grid), dim3(384), SM, p);
 }
 // (claude, E8 - above toutg90K: the caller's 8-bit triangle sets E8_WANT around runGated; --approx only, AF3_TOUT_E8=0/1 overrides)
 inline LF_TLS bool E8_WANT = false;
@@ -5116,13 +5157,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   // (#1237 K1, AF3_ROWCOL1=1, 16a2 level 2, default off) Dual Row+Col Q8_16 + Blk32K + Bias from one LN(z)
   if (FUSE_GIN_COL.want && ne && !FUSE_GIN.k8 && !FUSE_GIN.q8 && lm == 3 && !e8 &&
       PROD_P8.mode >= 0 && PROD_P8.mode <= 2 &&
-      p.blk32kOn && p.blk32kOnly && p.q8_16 && fl90::Q_COMPACT && !p.tkTileSlot && !p.lmKvDst && !useEdge && tgH > 0 &&
+      ((p.blk32kOn && p.blk32kOnly && fl90::Q_COMPACT) || (!p.blk32kOn && !fl90::Q_COMPACT && !p.qPk && !p.v8t)) && p.q8_16 && !p.tkTileSlot && !p.lmKvDst && !useEdge && tgH > 0 &&
       wBFold && FUSE_GIN_COL.Wq && FUSE_GIN_COL.Wb && FUSE_GIN_COL.out && FUSE_GIN_COL.bias) {
+    const bool sh = !p.blk32kOn;   // (claude: the short forms' plain f16 slots)
     const int Tcol = (L + 63) / 64;
     const size_t colQOff = ((size_t)128 * (size_t)L * (size_t)L + 4095u) & ~(size_t)4095u;
     const size_t colNeed = colQOff + (size_t)((L + 3) & ~3) * (size_t)Tcol * 32768u;
     const size_t colCap  = ((size_t)L * (size_t)L + 128u) * 1024u;
-    if (colNeed <= colCap) {
+    if (sh || colNeed <= colCap) {
       FUSE_GIN_COL.vShift = gout90::qkvVShift(FUSE_GIN_COL.vScale, L, false);
       const half* wQkvColFold = gout90::foldZeroSumRows(FUSE_GIN_COL.Wq, gin90::NQ, 0, 384, FUSE_GIN_COL.g_gin, FUSE_GIN_COL.b_gin,
                                                         gout90::qkvKShift(L, FUSE_GIN_COL.vScale != 1.f), FUSE_GIN_COL.vShift * (1.f / 32.f));
@@ -5132,13 +5174,13 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       pb.mwqkv_row = p.mwqkv;
       pb.mwqkv_col = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wQkvColFold,
                                 { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-      pb.mo8_row = p.mo8; pb.mk8t_row = p.mk8t;
+      pb.mo8_row = p.mo8; pb.mk8t_row = sh ? p.mo : p.mk8t;
       pb.wbRowKm = wBFold; pb.wbColKm = wBColFold;
       pb.bc = p.bc; pb.bi = p.bi;
       pb.dAmax = p.dAmax; pb.dEpsScaled = p.dEpsScaled;
       pb.bias_row = p.bias; pb.bias_col = FUSE_GIN_COL.bias;
       pb.col_q8 = reinterpret_cast<uint8_t*>(FUSE_GIN_COL.out);
-      pb.col_blk32k = pb.col_q8 + colQOff;
+      pb.col_blk32k = sh ? nullptr : pb.col_q8 + colQOff;
       pb.L = L; pb.tiles = p.tiles; pb.stride = p.stride; pb.T = Tcol;
       pb.qhs = p.qhs; pb.vs_row = p.vs; pb.vs_col = FUSE_GIN_COL.vScale;
       pb.qPk = p.qPk;
@@ -5148,23 +5190,23 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       pb.pvOvf = p.pvOvf;
       const bool kvr = kvRnd16On(L);
       if (PROD_P8.mode == 2) {
-        if (kvr) launchTgb16One<2, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<P8,KV>");
-        else     launchTgb16One<2, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG<P8>");
+        if (kvr) { if (sh) launchTgb16One<2, true, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<P8,KV>"); else launchTgb16One<2, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<P8,KV>"); }
+        else     { if (sh) launchTgb16One<2, false, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<P8>"); else launchTgb16One<2, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG<P8>"); }
         PROD_P8.ran = true;
       } else if (PROD_P8.mode == 1) {
-        if (kvr) launchTgb16One<1, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<AMAX,KV>");
-        else     launchTgb16One<1, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG<AMAX>");
+        if (kvr) { if (sh) launchTgb16One<1, true, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<AMAX,KV>"); else launchTgb16One<1, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<AMAX,KV>"); }
+        else     { if (sh) launchTgb16One<1, false, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<AMAX>"); else launchTgb16One<1, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG<AMAX>"); }
         PROD_P8.ran = true;
       } else {
-        if (kvr) launchTgb16One<0, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<KV>");
-        else     launchTgb16One<0, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG");
+        if (kvr) { if (sh) launchTgb16One<0, true, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<KV>"); else launchTgb16One<0, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<KV>"); }
+        else     { if (sh) launchTgb16One<0, false, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short"); else launchTgb16One<0, false>(pb, sms, "tout90::toutGinBoth90K_16_3WG"); }
       }
       FUSE_GIN.done = true;
       FUSE_GIN_COL.done = true;
       FUSE_GIN_COL.blk32k = pb.col_blk32k;
-      FUSE_GIN_COL.T = Tcol;
-      FUSE_GIN_COL.blk32kOnly = true;
-      FUSE_GIN_COL.qCompact = true;
+      FUSE_GIN_COL.T = sh ? 0 : Tcol;
+      FUSE_GIN_COL.blk32kOnly = !sh;
+      FUSE_GIN_COL.qCompact = !sh;
       FUSE_GIN_COL.qPk = pb.qPk;
       FUSE_GIN_COL.q8_16 = true;
       FUSE_GIN_COL.biasT16 = colBiasT16;

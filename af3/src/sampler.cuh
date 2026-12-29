@@ -1335,7 +1335,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) {
-      const size_t nS4 = nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
+      // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
+      //  only the noise conditioning's projection is copied then. AF3_DC_SINGLE_COPY=1 copies both; -1 poisons the plane, a test)
+      static const int dcCopyEnv = getenv("AF3_DC_SINGLE_COPY") ? atoi(getenv("AF3_DC_SINGLE_COPY")) : 0;
+      const bool dcUnread = dcCopyEnv <= 0 && DIFF_HALF && dfOpt->preG && DT_PRE_GN && DT_PRE_GR && !tomaActive && !atomaActive &&
+                            !splitTokens() && !STAGES && !M.has("oracle.stages.stages.encoder.tokenAct") &&
+                            !M.has("oracle.stages.stages.transformer.out") && !M.has("oracle.stages.stages.transformer.act") &&
+                            !M.has("oracle.stages.stages.conditioning.single");
+      if (dcUnread && dcCopyEnv < 0) CK(cudaMemsetAsync(dcSingle, 0xFF, nSingle * sizeof(float), STREAM));
+      const size_t nS4 = dcUnread ? 0 : nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
       const unsigned augPerSample = (unsigned)((atoms + 255) / 256);
       const unsigned augBlocks = augPerSample * (unsigned)ns;
       const unsigned preBlocks = (unsigned)((mx4 + 255) / 256);
