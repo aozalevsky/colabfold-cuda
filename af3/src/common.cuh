@@ -226,6 +226,7 @@ inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
 inline LF_TLS bool DTRIM_LATE = false;
+inline LF_TLS int DT_BLK = -1;      // (#1234: the token transformer's block whose kernels are being launched; -1 outside its loop)
 inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now launched or captured is past the noisy phase: dTrim16)
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
@@ -474,7 +475,7 @@ inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_QKVG_CALLS = 0;
 inline LF_TLS unsigned SPARSE_PLAIN_CALLS = 0;
 inline LF_TLS unsigned SPARSE_DENSE_CALLS = 0;
-inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0; return v; }
+inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 2; return v; }
 inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769; return v; }
 inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
 inline int spLm64FuseEnv() { static const int v = getenv("AF3_FL_LM64_FUSE") ? atoi(getenv("AF3_FL_LM64_FUSE")) : 1; return v; }
@@ -3398,17 +3399,28 @@ inline int dTrimLateT() {
   return v;
 }
 inline double dTrimSigma() { static const double v = getenv("AF3_DTRIM16_SIGMA") ? atof(getenv("AF3_DTRIM16_SIGMA")) : 8.2; return v; }
+// (#1234) The finer rounding of the late steps is needed only where bonds and ligand poses are made, the first token blocks: 20 ligand
+// complexes x 6 seeds, C-N spread +83 pct with no block fine, +19 with 0-3 or 0-5, +3.7 with 0-7, +.4 with 0-9 (ligand lDDT -.0008 +-
+// .0004). Blocks from hi on keep the early codes. One step coarser there breaks complexes (FXE 9: -.057). AF3_DTRIM16_FINE_BLK=lo:hi,
+// default 0:10; 0:24 = every block fine (C341).
+inline bool dTrimLateNow() {
+  static const std::pair<int, int> v = []() -> std::pair<int, int> {
+    int a = 0, z = 0; const char* e = getenv("AF3_DTRIM16_FINE_BLK");
+    return e && sscanf(e, "%d:%d", &a, &z) == 2 ? std::pair<int, int>{a, z} : std::pair<int, int>{0, 10};
+  }();
+  return lfmath::DTRIM_LATE && (lfmath::DT_BLK < 0 || (lfmath::DT_BLK >= v.first && lfmath::DT_BLK < v.second));
+}
 inline int dTrim16(int site) {
   static const int t = [] { const char* e = getenv("AF3_DTRIM16"); const int v = e ? atoi(e) : 7; return v >= 0 && v <= 7 ? v : 0; }();
   static const int sites = getenv("AF3_DTRIM16_SITES") ? atoi(getenv("AF3_DTRIM16_SITES")) : 31;
   if (!((sites & site) && !fp8TriHopper() && lfmath::allowApprox2()) || t == 0) return 0;
   if (dTrimFxqOn()) {
-    const int e = (site == 1) ? (lfmath::DTRIM_LATE ? dTrimFxqS1Late() : dTrimFxqS1())
-                              : (lfmath::DTRIM_LATE ? dTrimFxqLate()   : dTrimFxqEarly());
+    const int e = (site == 1) ? (dTrimLateNow() ? dTrimFxqS1Late() : dTrimFxqS1())
+                              : (dTrimLateNow() ? dTrimFxqLate()   : dTrimFxqEarly());
     if (e >= 3) return e + 5;
-    return lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t;
+    return dTrimLateNow() ? std::min(t, dTrimLateT()) : t;
   }
-  return lfmath::DTRIM_LATE ? std::min(t, dTrimLateT()) : t;
+  return dTrimLateNow() ? std::min(t, dTrimLateT()) : t;
 }
 // (#1179) 16a2 diffusion FXQ (codes 8..15 -> E = code - 5 in 3..10, C = 1.5*2^E; add+sub f16x2 propagates 0x7fff NaN & Inf,
 // fixing #1131's 0x7fff -> -0, and snaps sparse small channels to exact 0.0; v256 shifts C by 1/256 for V cols 1536..2303)

@@ -10,6 +10,7 @@
 #pragma once
 #include <cuda.h>
 
+#include <map>
 namespace fl90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_FL90 1
@@ -58,6 +59,7 @@ inline bool qhOn() { static const bool on = !(getenv("AF3_QH") && !atoi(getenv("
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
   bool sparseOk = false;     // (block-sparse pair attention: Pairformer blocks >= skipB)
+  int spKey = -1;            // (#1244: 2 x Pairformer block + ending: the attention's own mask slot)
   bool out8Want = false, out8 = false;   // (#438B: gathered written directly as e4m3 [n][n][128])
   bool qh = false;           // (QH: the f16 queries were written times qs)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
@@ -67,14 +69,18 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
-// Opt-in Hopper block-sparse pair attention (default OFF: AF3_FL_SP_MODE=0; 1=adaptive smooth b_lse + per-row rescue; 9=all-ones diagnostic control).
+// Hopper block-sparse pair attention (AF3_FL_SP_MODE=2 default ON for --approx=2 without --toma; 0=off; 1=adaptive smooth b_lse; 9=all-ones diagnostic control).
 inline bool spPassesSetEnv() { static const bool v = getenv("AF3_FL_SP_PASSES") != nullptr; return v; }
 inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? atoi(getenv("AF3_FL_SP_PASSES")) : -1; return v; }
 inline int spSkipBEnv() { static const int v = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : 2; return v; }
 inline int spKEnv() { static const int v = getenv("AF3_FL_SP_K") ? atoi(getenv("AF3_FL_SP_K")) : 3; return v; }
 inline float spTauEnv() { static const float v = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f; return v; }
-inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : 7; return v; }
+inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : (spModeEnv() == 2 ? 3 : 7); return v; }
 inline int spRowTilePctEnv() { static const int v = getenv("AF3_FL_SP_ROW_TILE_PCT") ? atoi(getenv("AF3_FL_SP_ROW_TILE_PCT")) : 20; return v; }
+inline int spMassPctEnv() { static const int v = getenv("AF3_FL_SP_MASS_PCT") ? atoi(getenv("AF3_FL_SP_MASS_PCT")) : 96; return v; }
+inline int spPStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_PSTEP") ? atoi(getenv("AF3_FL_SP_PSTEP")) : 8; return x < 1 ? 1 : (x > 64 ? 64 : x); }(); return v; }
+inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RSTEP") ? atoi(getenv("AF3_FL_SP_RSTEP")) : 4; return x < 1 ? 1 : (x > 4 ? 4 : x); }(); return v; }
+inline int spQkScalePctEnv() { static const int v = getenv("AF3_FL_SP_QK_SCALE_PCT") ? atoi(getenv("AF3_FL_SP_QK_SCALE_PCT")) : 100; return v; }
 inline uint32_t* spBufDev() {
   static LF_TLS uint32_t* d = nullptr;
   // Deterministic pre-capture 1,048,640 B scratch ((16 + 512 * 16 * 32) * sizeof(uint32_t), covers n <= 2048, H <= 16):
@@ -85,7 +91,55 @@ inline uint32_t* spBufDev() {
   if (!d) { CK(cudaMalloc(&d, kSpBufBytes)); CK(cudaMemset(d, 0, (size_t)64)); }
   return d;
 }
-inline bool pairformerSparseEligible(const char* pre) {
+// (#1244 host-only zero-launch selector reuse, mode 2 only: AF3_FL_SP_SEL = bitmask of sparse passes that run the selector
+//  (bit 0 always forced on). On reuse passes launchSpSel skips BOTH selector kernels completely and the attention consumes
+//  the slot written by the last select pass via a separate reuse CUDA graph -> zero selector launches, zero PDL bubbles.)
+constexpr int SP_SLOTS = 128;
+constexpr size_t SP_SLOT_WORDS = 70656;     // header 16 + masks 512 * 4 * 32 + pad, bias LSE 4096 at 65568, bad flags after it
+// (claude #1245: chains shorter than AF3_FL_SP_SHORT tokens - peptides, oligonucleotides, ligands - are averaged away in the selector's
+//  64-token tile means. Bit t = tile t holds a token of such a chain: AF3_FL_SP_SHORT_LVL=1 always keeps it as a key tile, =2 also computes
+//  every key for the rows and queries in it. No short chain: no bit, same masks)
+inline int spShortEnv()    { static const int v = getenv("AF3_FL_SP_SHORT") ? atoi(getenv("AF3_FL_SP_SHORT")) : 64; return v; }
+inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") ? atoi(getenv("AF3_FL_SP_SHORT_LVL")) : 2; return v; }
+inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
+inline void spShortTiles(const int* asym, int n) {
+  SP_SHORT_TILES = 0u;
+  if (!asym || spShortEnv() <= 0 || n > 2048) return;
+  std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
+  for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+}
+inline uint32_t spSelEnv() {
+  static const uint32_t v = []() -> uint32_t {
+    const char* e = getenv("AF3_FL_SP_SEL");
+    if (!e) return 0x03u;
+    const uint32_t x = (uint32_t)strtoul(e, nullptr, 0);
+    return x ? (x | 1u) : 0u;
+  }();
+  return v;
+}
+inline bool spReuse() { return spSelEnv() != 0u && spModeEnv() == 2 && spLm64Env() <= 0; }
+inline LF_TLS bool SPARSE_SELECT_PASS = true;
+// (a slot belongs to a block and a direction, not to a running count: a block held in its safe form is dense in some passes only)
+inline LF_TLS int SP_SLOT = -1;
+inline LF_TLS bool SP_CHOSEN[SP_SLOTS] = {};     // this fold's selectors have written the slot
+inline uint32_t* spSlotBase() {
+  static LF_TLS uint32_t* d = nullptr;
+  if (!d) { CK(cudaMalloc(&d, (SP_SLOTS * SP_SLOT_WORDS + 16) * 4)); CK(cudaMemset(d, 0, (SP_SLOTS * SP_SLOT_WORDS + 16) * 4)); }
+  return d;
+}
+inline uint32_t* spCurDev() { return (spReuse() && SP_SLOT >= 0) ? (spSlotBase() + (size_t)SP_SLOT * SP_SLOT_WORDS) : spBufDev(); }
+inline void spFoldReset() {
+  if (!spReuse()) return;
+  (void)spSlotBase();
+  SP_SLOT = -1;
+  for (bool& c : SP_CHOSEN) c = false;
+  SPARSE_SELECT_PASS = true;
+}
+inline void spPassReset() {
+  if (!spReuse() || !SPARSE_PASS) return;
+  SP_SLOT = -1;
+}
+inline bool pairformerSparseEligible(const char* pre, int* blk = nullptr) {
   if (!pre) return false;
   constexpr char kPref[] = "trunk.pairformerBlocks.";
   for (int i = 0; i < 23; ++i) if (pre[i] != kPref[i]) return false;
@@ -93,6 +147,7 @@ inline bool pairformerSparseEligible(const char* pre) {
   if (*p < '0' || *p > '9') return false;
   int idx = 0;
   while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
+  if (blk) *blk = idx;
   return (*p == '\0' || *p == '.') && idx >= spSkipBEnv();
 }
 // P[V|1] IN HALF ACCUMULATORS CAN OVERFLOW (PVAcc<true>): the '|1' sum is bounded by 2^thOff x keys and O by that times
@@ -1576,6 +1631,15 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   }
   __syncthreads();
 
+  // Mode 2 Stage 1: publish per-(h, qt, kt) bias log2 LSE + per-(h, qt) bad flag to spBuf tail (zero cross-CTA race) and return.
+  if (spMode == 2 && lmBiasOut == nullptr) {
+    float* biasLseG = reinterpret_cast<float*>(buf + 65568u);
+    uint32_t* biasBadG = buf + 65568u + 4096u;
+    if (tid < tiles) biasLseG[(h * 32 + qt) * 32 + tid] = sLse[tid];
+    if (tid == 0) biasBadG[h * 32 + qt] = (sMeta[0] != 0u) ? 1u : 0u;
+    return;
+  }
+
   // Initial tile-level mask (warp 0).
   if (warp == 0) {
     const float myLse = (lane < tiles) ? sLse[lane] : -1e30f;
@@ -1647,12 +1711,286 @@ __global__ void __launch_bounds__(640, 1) streamRows_spSelK(
     int qLayout = 0, int kStrideInfo = 0) {
 #if LF_FL90
   (void)kPtr;
-  half* lmBiasOut = (kStrideInfo >= 0) ? reinterpret_cast<half*>(const_cast<void*>(qPtr)) : nullptr;
+  half* lmBiasOut = (kStrideInfo >= 0 && p.tailE != 2) ? reinterpret_cast<half*>(const_cast<void*>(qPtr)) : nullptr;
   spSelBody<BT>(p, lmBiasOut, qLayout, kStrideInfo);
 #else
   (void)p; (void)qPtr; (void)kPtr; (void)qLayout; (void)kStrideInfo;
 #endif
 }
+
+// Mode 2 Stage 2: per-(g8, head) stride-sampled coarse QxK + bias item-level selector (non-merging, buf[0] == 2).
+// Chooses ONE mask per consumer item (including both halves of 8-row P8/P8T pairs) and writes it identically to all
+// qt slots of that item -> zero consumer union inflation, zero consumer kernel changes.
+__global__ void __launch_bounds__(256) streamRows_spMode2QkK(
+    const __grid_constant__ Params p,
+    const void* qPtr, const void* kPtr,
+    int qLayout, int kInfo, int kvRg4,
+    int pStep, int rStep, float massTarget, float qkScale) {
+#if LF_FL90
+  const int tid  = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g8   = (int)blockIdx.x;
+  const int h    = (int)blockIdx.y;
+  const int n    = p.n;
+  const int tiles = (n + 63) / 64;
+  const int kT       = kInfo >> 4;
+  const int itemKind = kInfo & 15;
+  const bool qPacked  = (qLayout & 2) != 0;
+  const bool qCompact = (qLayout & 64) != 0;
+  const bool kSpec    = (qLayout & 8) != 0;   // kv8p when is8, blk32k when !is8
+  const bool is8      = (qLayout & 32) != 0;
+
+  uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
+  uint32_t* itemMaskG = buf + 16;
+  const float* biasLseG = reinterpret_cast<const float*>(buf + 65568u);
+  const uint32_t* biasBadG = buf + 65568u + 4096u;
+
+  __shared__ float sQ[2][32][32];
+  __shared__ float sK[2][32][32];
+  __shared__ float sW[2][32][32];
+  __shared__ uint32_t sBad;
+
+  if (tid == 0) sBad = 0u;
+  __syncthreads();
+  PDL_WAIT();
+
+  auto e4m3ToF32 = [](uint8_t b) -> float {
+    uint16_t pair = (uint16_t)b;
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(pair));
+    return __half2float(*reinterpret_cast<const half*>(&h2));
+  };
+  auto warpMax = [](float v) -> float {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, off));
+    return v;
+  };
+  auto warpSum = [](float v) -> float {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(~0u, v, off);
+    return v;
+  };
+
+  const int nLiveHf = (8 * g8 + 4 < n) ? 2 : 1;
+  const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
+  const uint8_t* kU8 = static_cast<const uint8_t*>(kPtr);
+  const half* kH16Base = static_cast<const half*>(kPtr);
+  const size_t qPosStride = qPacked ? 32u : (qCompact ? 128u : 1024u);
+
+  // Phase A: Strided coalesced load + average of Q and K per (hf, tile, d=lane).
+  for (int hf = 0; hf < nLiveHf; ++hf) {
+    const int rg = 2 * g8 + hf;
+    const int rBase = rg * 4;
+    const int rCnt = (rBase + 4 <= n) ? 4 : (n - rBase);
+    for (int t = warp; t < tiles; t += 8) {
+      const int pos0 = t * 64;
+      const int cnt = (pos0 + 64 <= n) ? 64 : (n - pos0);
+      float sumQ = 0.f, sumK = 0.f;
+      int nAcc = 0;
+      for (int rr = 0; rr < rCnt; rr += rStep) {
+        const int row = rBase + rr;
+        const uint8_t* qRow = qPacked
+            ? (qU8 + ((size_t)h * (size_t)n + (size_t)row) * (size_t)n * 32u)
+            : (qU8 + (size_t)row * (size_t)n * qPosStride + (size_t)h * 32u);
+        const uint8_t* k8Row = (is8 && kSpec)
+            ? (kU8 + (((size_t)h * (size_t)kvRg4 + (size_t)rg) * (size_t)kT + (size_t)t) * 16384u + (size_t)rr * 2048u)
+            : nullptr;
+        const half* k16Blk = (!is8 && kSpec)
+            ? reinterpret_cast<const half*>(kU8 + (((size_t)(rg * 4 + h) * (size_t)kT + (size_t)t) * 8u + (size_t)(2 * rr)) * 4096u)
+            : nullptr;
+        const half* k16Qkvg = (!is8 && !kSpec)
+            ? (kH16Base + (size_t)row * (size_t)n * 512u + 128u + (size_t)h * 32u)
+            : nullptr;
+        for (int ks = 0; ks < cnt; ks += pStep) {
+          const int pos = pos0 + ks;
+          sumQ += e4m3ToF32(qRow[(size_t)pos * qPosStride + (size_t)lane]);
+          float kv = 0.f;
+          if (is8 && kSpec) {
+            kv = e4m3ToF32(k8Row[ks * 32 + (lane ^ (((ks >> 2) & 1) << 4))]);
+          } else if (!is8 && kSpec) {
+            kv = __half2float(k16Blk[ks * 32 + lane]);
+          } else if (!is8) {
+            kv = __half2float(k16Qkvg[(size_t)pos * 512u + (size_t)lane]);
+          }
+          sumK += kv;
+          ++nAcc;
+        }
+      }
+      const float inv = (nAcc > 0) ? (1.f / (float)nAcc) : 0.f;
+      sQ[hf][t][lane] = sumQ * inv;
+      sK[hf][t][lane] = sumK * inv;
+    }
+  }
+  __syncthreads();
+
+  // Phase B: Coarse (Q_bar . K_bar) * qkScale + biasLse64 -> per-qt softmax weights sW[hf][qt][kt].
+  for (int idx = warp; idx < nLiveHf * tiles; idx += 8) {
+    const int hf = idx / tiles;
+    const int qt = idx - hf * tiles;
+    if (lane == 0 && biasBadG[h * 32 + qt] != 0u) atomicOr(&sBad, 1u);
+    const float qv = sQ[hf][qt][lane];
+    float myScore = -1e30f;
+    for (int kt = 0; kt < tiles; ++kt) {
+      float dot = qv * sK[hf][kt][lane];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
+      if (lane == kt) myScore = qkScale * dot + biasLseG[(h * 32 + qt) * 32 + kt];
+    }
+    const int badLane = (lane < tiles) && (isnan(myScore) || (isinf(myScore) && myScore > 0.f));
+    if (__any_sync(~0u, badLane) && lane == 0) atomicOr(&sBad, 1u);
+    const float mx = warpMax(myScore);
+    const float w = (lane < tiles && myScore > -1e20f && mx > -1e20f) ? exp2f(myScore - mx) : 0.f;
+    const float z = warpSum(w);
+    if (!(z > 0.f) || isnan(z) || isinf(z)) {
+      if (lane == 0) atomicOr(&sBad, 1u);
+      if (lane < tiles) sW[hf][qt][lane] = 0.f;
+    } else if (lane < tiles) {
+      sW[hf][qt][lane] = w / z;
+    }
+  }
+  __syncthreads();
+
+  // Phase C: One decision per consumer item (zero union inflation, incl. 8-row P8 / P8T pairs).
+  const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+  const int spDiag = p.tailHB;
+  const int minKeep = (p.tailHA > 3) ? p.tailHA : 3;
+  const bool forceLast = (((n - 1) % 64) + 1) <= 48;
+  const bool forceDense = (sBad != 0u) || (massTarget >= 1.f) || (p.tailE == 9);
+
+  const uint32_t shKey = (uint32_t)p.tailP, shAll = (uint32_t)p.tailTotS;     // (#1245)
+  auto pickMask = [&](float myP, uint32_t fMask, bool all) -> uint32_t {
+    if (forceDense || all) return fullM;
+    const float pSum = warpSum(myP);
+    myP = (pSum > 0.f) ? (myP / pSum) : ((lane < tiles) ? (1.f / (float)tiles) : 0.f);
+    uint32_t m = fMask & fullM;
+    float kept = warpSum(((lane < tiles) && (((m >> lane) & 1u) != 0u)) ? myP : 0.f);
+    while ((kept < massTarget || __popc(m) < minKeep) && m != fullM) {
+      const float cand = (lane < tiles && (((m >> lane) & 1u) == 0u)) ? myP : -1.f;
+      const float bestV = warpMax(cand);
+      const uint32_t tie = __ballot_sync(~0u, lane < tiles && (((m >> lane) & 1u) == 0u) && cand == bestV);
+      if (tie == 0u) break;
+      const int bestT = __ffs((int)tie) - 1;
+      m |= (1u << bestT);
+      if (bestV > 0.f) kept += bestV;
+    }
+    if (__popc(m) < 3) m = (m | 7u) & fullM;
+    return m & fullM;
+  };
+
+  int nItems = 0;
+  int nTrip = 0, nPair = 0;
+  if (itemKind == 0) {
+    nPair = (3 - (tiles % 3)) % 3;
+    nTrip = (tiles - 2 * nPair) / 3;
+    nItems = nTrip + nPair;
+  } else if (itemKind == 1) {
+    nPair = (4 - (tiles % 4)) % 4;
+    nTrip = (tiles - 3 * nPair) / 4;
+    nItems = nTrip + nPair;
+  } else if (itemKind == 2) {
+    nTrip = tiles / 4;
+    nItems = nTrip + 1;
+  } else {
+    nTrip = tiles / 4;
+    nItems = nTrip + 1;
+  }
+
+  for (int it = warp; it < nItems; it += 8) {
+    int qt0 = 0, nq = 0;
+    bool isP8 = false;
+    if (itemKind == 0) {
+      if (it < nTrip) { qt0 = it * 3; nq = 3; }
+      else            { qt0 = nTrip * 3 + (it - nTrip) * 2; nq = 2; }
+    } else if (itemKind == 1) {
+      if (it < nTrip) { qt0 = it * 4; nq = 4; }
+      else            { qt0 = nTrip * 4 + (it - nTrip) * 3; nq = 3; }
+    } else if (itemKind == 2) {
+      if (it < nTrip) { qt0 = it * 4; nq = 4; }
+      else            { qt0 = nTrip * 4; nq = tiles - qt0; isP8 = true; }
+    } else {
+      if (it < nTrip - 1)      { qt0 = it * 4; nq = 4; }
+      else if (it == nTrip - 1){ qt0 = (nTrip - 1) * 4; nq = 2; isP8 = true; }
+      else                     { qt0 = tiles - 3; nq = 3; }
+    }
+    uint32_t fBase = shKey, qBits = 0u;
+    for (int q = qt0; q < qt0 + nq && q < tiles; ++q) qBits |= 1u << q;
+    const uint32_t rBits = (1u << ((8 * g8) >> 6)) | ((8 * g8 + 4 < n) ? (1u << ((8 * g8 + 4) >> 6)) : 0u);
+    const bool all = ((qBits | rBits) & shAll) != 0u;
+    if (spDiag & 1) {
+      for (int q = qt0; q < qt0 + nq && q < tiles; ++q) fBase |= (1u << q);
+    }
+    if (spDiag & 4) {
+      for (int q = qt0; q < qt0 + nq && q < tiles; ++q) {
+        if (q > 0) fBase |= (1u << (q - 1));
+        if (q + 1 < tiles) fBase |= (1u << (q + 1));
+      }
+    }
+    if (forceLast) fBase |= (1u << (tiles - 1));
+
+    if (isP8) {
+      float myP = 0.f;
+      if (lane < tiles) {
+        for (int hf = 0; hf < nLiveHf; ++hf)
+          for (int q = qt0; q < qt0 + nq && q < tiles; ++q)
+            myP += sW[hf][q][lane];
+      }
+      uint32_t fMask = fBase;
+      if (spDiag & 2) {
+        const int rt0 = (8 * g8) >> 6;
+        if (rt0 < tiles) fMask |= (1u << rt0);
+        if (spDiag & 8) { if (rt0 > 0) fMask |= (1u << (rt0 - 1)); if (rt0 + 1 < tiles) fMask |= (1u << (rt0 + 1)); }
+        if (8 * g8 + 4 < n) {
+          const int rt1 = (8 * g8 + 4) >> 6;
+          if (rt1 < tiles) fMask |= (1u << rt1);
+          if (spDiag & 8) { if (rt1 > 0) fMask |= (1u << (rt1 - 1)); if (rt1 + 1 < tiles) fMask |= (1u << (rt1 + 1)); }
+        }
+      }
+      const uint32_t m = pickMask(myP, fMask, all);
+      if (lane == 0) {
+        for (int hf = 0; hf < nLiveHf; ++hf) {
+          const int rg = 2 * g8 + hf;
+          uint32_t* dst = itemMaskG + (rg * p.heads + h) * 32;
+          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
+        }
+      }
+    } else {
+      for (int hf = 0; hf < nLiveHf; ++hf) {
+        float myP = 0.f;
+        if (lane < tiles) {
+          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += sW[hf][q][lane];
+        }
+        uint32_t fMask = fBase;
+        if (spDiag & 2) {
+          const int rt = ((2 * g8 + hf) * 4) >> 6;
+          if (rt < tiles) fMask |= (1u << rt);
+          if (spDiag & 8) { if (rt > 0) fMask |= (1u << (rt - 1)); if (rt + 1 < tiles) fMask |= (1u << (rt + 1)); }
+        }
+        const uint32_t m = pickMask(myP, fMask, all);
+        if (lane == 0) {
+          const int rg = 2 * g8 + hf;
+          uint32_t* dst = itemMaskG + (rg * p.heads + h) * 32;
+          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
+        }
+      }
+    }
+  }
+
+  if (g8 == 0 && h == 0 && tid == 0) {
+    buf[0] = 2u;
+    buf[1] = (uint32_t)p.tailHB;
+    buf[2] = (uint32_t)tiles;
+    buf[3] = (uint32_t)p.heads;
+    buf[4] = 0u;
+    buf[5] = 0u;
+    buf[6] = 0u;
+  }
+#else
+  (void)p; (void)qPtr; (void)kPtr; (void)qLayout; (void)kInfo; (void)kvRg4;
+  (void)pStep; (void)rStep; (void)massTarget; (void)qkScale;
+#endif
+}
+
 
 // K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
 // QQ (with four warpgroups): two rows x two query tiles a block where it was four rows x one
@@ -10833,7 +11171,8 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
 #endif
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
-  if (!spBs8Ok || (spMode != 1 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (!spBs8Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (spMode == 2 && spLm64Env() > 0) return false;
   if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || !p.pv8t || !p.kv8p || !p.out8 || !(p.pv8Th > 6.5f) || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox() || !pv8Env() || !p.use195 || p.outSc != 1.f) return false;
@@ -10852,7 +11191,8 @@ inline bool sp16WillRun(const Params& p, int mode) {
 #endif
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
-  if (!spBs16Ok || (spMode != 1 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (!spBs16Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (spMode == 2 && spLm64Env() > 0) return false;
   if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox()) return false;
@@ -10861,13 +11201,21 @@ inline bool sp16WillRun(const Params& p, int mode) {
   return flFrozen16(ps, true);
 }
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
+  if (spReuse()) {
+    SP_SLOT = GATE_OUT.spKey;
+    if (SP_SLOT < 0 || SP_SLOT >= SP_SLOTS || pIn.heads != 4) { fprintf(stderr, "AF3_FL_SP_SEL: slot %d of %d, %d heads\n", SP_SLOT, SP_SLOTS, pIn.heads); lfExit(1); }
+    const bool keep = !SPARSE_SELECT_PASS && SP_CHOSEN[SP_SLOT];
+    SP_CHOSEN[SP_SLOT] = true;
+    if (keep) return;     // (#1244 zero-launch reuse: consumer reads cached slot via spCurDev())
+  }
   constexpr size_t SEL_SMEM = 65536 + 9216;
   const int spTiles = (pIn.n + BQ - 1) / BQ;
   Params psSel = pIn;
-  psSel.out = spBufDev();
+  psSel.out = spCurDev();
   psSel.tailE = spModeEnv();
   psSel.tailHA = spKEnv();
   psSel.tailHB = spDiagEnv();
+  psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
   auto runSelK = [&](auto btTag) {
@@ -10876,10 +11224,21 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     static LF_TLS bool sReady = false;
     if (!sReady) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SEL_SMEM)); sReady = true; }
     // trunkPdlLaunchMask forwards (psSel, qPtr, kPtr, qLayout, kStrideInfo) identically to BOTH PDL and non-PDL launches.
+    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : -1;
     trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(640), SEL_SMEM,
-                          psSel, qPtr, kPtr, qLayout, kStrideInfo);
+                          psSel, qPtr, kPtr, qLayout, selKInfo);
   };
   if (pIn.biasT) runSelK(std::true_type{}); else runSelK(std::false_type{});
+  if (psSel.tailE == 2 && spLm64Env() <= 0) {
+    const int g8Cnt = (pIn.n + 7) / 8;
+    const int kvRg4 = kv8pRows(pIn.n) >> 2;
+    const float massTgt = (float)spMassPctEnv() * 0.01f;
+    const float qkSc = (float)spQkScalePctEnv() * 0.01f;
+    trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
+                          dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
+                          psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
+                          spPStepEnv(), spRStepEnv(), massTgt, qkSc);
+  }
 }
 // Byte-exact template-stack D=16 R=4 rows x TQ=2 query tiles (QT=16 / L=1000: beats LONG_BIAS by -13..-17 ms on 132 SMs).
 // 4D grouped K+V TMA (16 KiB/stage), 3D 4-row unswizzled Q/G TMA, register-A qa0/qa1 + register gate ga/gb (immediate qEmpty
@@ -12904,15 +13263,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
                   }
                     launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), false);
-                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    p.qBias = reinterpret_cast<const float*>(spCurDev());
                     ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; if (!useBlk32k) ++SPARSE_LM64_QKVG_CALLS; spRan16 = true;
                   }
                 } else {
-                  const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                  static const bool flP8_16 = !(getenv("AF3_FL_P8") && !atoi(getenv("AF3_FL_P8")));
+                  static const bool p8Any16 = !(getenv("AF3_FL_P8_ANY") && !atoi(getenv("AF3_FL_P8_ANY")));
+                  const int lastW16 = (last <= 16) ? 16 : (last <= 32) ? 32 : (last <= 48) ? 48 : BK;
+                  const bool isP8_16 = flP8_16 && (lastW16 == 64 || lastW16 == 32) && (qt1 % 4) == 2 &&
+                                       ((n % 8) == 0 || (p8Any16 && useRh4x4 && !p.qHp && !p.biasT));
+                  const int itemKind16 = isP8_16 ? 2 : 1;
+                  const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (useBlk32k ? 8 : 0) | (p.q8_16 ? 16 : 0) | ((qCompact && useBlk32k) ? 64 : 0);
                   launchSpSel(p, static_cast<const void*>(qkvg),
                               useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
-                              qLay16, -1, false);
-                  p.qBias = reinterpret_cast<const float*>(spBufDev());
+                              qLay16, ((useBlk32k ? blk32kT : 0) << 4) | itemKind16, false);
+                  p.qBias = reinterpret_cast<const float*>(spCurDev());
                   ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16 = true;
                 }
               }
@@ -12931,11 +13296,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.biasT = bt16G.armed;
               bool spRan16_3 = false;
               if (sp16WillRun(p, pvHaccMode16) && spLm64Env() <= 0) {
-                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (useBlk32k ? 8 : 0) | (p.q8_16 ? 16 : 0) | ((qCompact && useBlk32k) ? 64 : 0);
                 launchSpSel(p, static_cast<const void*>(qkvg),
                             useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
-                            qLay16, -1, false);
-                p.qBias = reinterpret_cast<const float*>(spBufDev());
+                            qLay16, ((useBlk32k ? blk32kT : 0) << 4) | 0, false);
+                p.qBias = reinterpret_cast<const float*>(spCurDev());
                 ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16_3 = true;
               }
               if (!spRan16_3 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
@@ -13154,13 +13519,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
                     }
                       launchSpSel(p, static_cast<const void*>(lmBiasBuf), nullptr, biasD0, spLm64AlphaEnv(), true);
-                      p.qBias = reinterpret_cast<const float*>(spBufDev());
+                      p.qBias = reinterpret_cast<const float*>(spCurDev());
                       ++SPARSE_CALLS; ++SPARSE_LM64_CALLS; spRan8 = true;
                     }
                   } else {
-                    const int qLay8 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (qCompact ? 4 : 0) | (p.kv8p ? 8 : 0) | (1 << 5);
-                    launchSpSel(p, static_cast<const void*>(qkvg), static_cast<const void*>(v8tBuf), qLay8, -1, true);
-                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    static const int flP8_8  = getenv("AF3_FL_P8_8") ? atoi(getenv("AF3_FL_P8_8")) : 1;
+                    static const int flP8T_8 = getenv("AF3_FL_P8T")  ? atoi(getenv("AF3_FL_P8T"))  : 1;
+                    const bool isP8_8 = flP8_8 && (flP8_8 != 2 || ((lastW8 == 64 || lastW8 == 32) && (n % 8) == 0)) && (qt1 % 4) == 2;
+                    const bool old791_8 = (lastW8 == 32 && qt1 == 13 && (n == 800 || n == 792) && heads == 4 && sms == 132);
+                    const bool isP8T_8 = !isP8_8 && (lastW8 <= 32) && flP8T_8 && (old791_8 || (flP8T_8 != 2 && (qt1 % 4) == 1 && qt1 >= 5));
+                    const int itemKind8 = isP8_8 ? 2 : (isP8T_8 ? 3 : 1);
+                    const int qLay8 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (qCompact ? 4 : 0) | (p.kv8p ? 8 : 0) | (1 << 5) | (qCompact ? 64 : 0);
+                    launchSpSel(p, static_cast<const void*>(qkvg), static_cast<const void*>(v8tBuf), qLay8, (v8tT << 4) | itemKind8, true);
+                    p.qBias = reinterpret_cast<const float*>(spCurDev());
                     ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan8 = true;
                   }
                 }

@@ -436,7 +436,26 @@ __device__ __forceinline__ __half2 dgLeafMaxAbs(uint32_t a, uint32_t b) {
 __device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_t b) {
   return __hmax2_nan(__hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&a)), __habs2(*reinterpret_cast<const __half2*>(&b))), acc);
 }
-template <int NG>
+template <int Y8_FMT>
+__device__ __forceinline__ uint2 dgCvt4H2ToY8(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+  uint16_t e0, e1, e2, e3;
+  if constexpr (Y8_FMT == 1) {
+    asm("cvt.rn.satfinite.e5m2x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(w0));
+    asm("cvt.rn.satfinite.e5m2x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(w1));
+    asm("cvt.rn.satfinite.e5m2x2.f16x2 %0, %1;\n" : "=h"(e2) : "r"(w2));
+    asm("cvt.rn.satfinite.e5m2x2.f16x2 %0, %1;\n" : "=h"(e3) : "r"(w3));
+  } else {
+    const uint32_t qSc = 0x34003400u; // 0.25f x2 -> E4M3 range +-1792
+    w0 = dg90_hmul2(w0, qSc); w1 = dg90_hmul2(w1, qSc);
+    w2 = dg90_hmul2(w2, qSc); w3 = dg90_hmul2(w3, qSc);
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(w0));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(w1));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e2) : "r"(w2));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e3) : "r"(w3));
+  }
+  return make_uint2((uint32_t)e0 | ((uint32_t)e1 << 16), (uint32_t)e2 | ((uint32_t)e3 << 16));
+}
+template <int NG, int Y8_FMT = 0>
 __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u, bool v256 = false) {
   const DTrim16 xt(trim, v256);                  // (#1131/#1179; checks read raw words, dgTrimCarry2 adds conservative carry)
   static_assert(NG == 3 || NG == 6 || NG == 8, "dgStoreAndCheck supports NG=3 (N=96), NG=6 (N=192), or NG=8 (N=256)");
@@ -445,7 +464,11 @@ __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, 
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
     const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
-    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
+    if constexpr (Y8_FMT > 0) {
+      *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(dst) + gg * 32) = dgCvt4H2ToY8<Y8_FMT>(w0, w1, w2, w3);
+    } else {
+      *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
+    }
     if constexpr (NG == 3) {
       // 4 + 4 + 4 packed words = 6 ops + 2 final HMNMX2.NAN (depth 3)
       if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
@@ -3389,7 +3412,7 @@ inline void launchF16ZeroY1Wg(const half* x, const half* wKMajorPerm32, half* ou
 
 // 3-WG FP16 X @ W^T (BM=192, BN=96, BK=64, ST=6, 384 thr, 221 KiB SMEM) with PERM32 weights + ZeroY direct STG.128 + PDL.
 // Exact 1 wave (128 CTAs) at L=600 (M=3008) and exact 2 waves (256 CTAs) at L=1200 (M=6000) for N=768 OUT & DOWN!
-template <int ST, int KFIX = 0, bool HACC = false>
+template <int ST, int KFIX = 0, bool HACC = false, int Y8_FMT = 0>
 __global__ void __launch_bounds__(384, 1)
 f16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3487,19 +3510,24 @@ f16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      if constexpr (HACC) {
-        dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+      if constexpr (HACC && Y8_FMT > 0) {
+        half* dst8 = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.N + n0 + tig * 8);
+        dgStoreAndCheck<3, Y8_FMT>(dst8, accH, side, row, p.liveM);
       } else {
-        const int o = side ? 2 : 0;
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        if constexpr (HACC) {
+          dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+        } else {
+          const int o = side ? 2 : 0;
 #pragma unroll
-        for (int gg = 0; gg < 3; ++gg) {
-          const int b = gg * 16;
-          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          for (int gg = 0; gg < 3; ++gg) {
+            const int b = gg * 16;
+            const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+            const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+            const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+            const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          }
         }
       }
     }
@@ -3507,7 +3535,7 @@ f16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
 #endif
 }
 
-template <int ST, int KFIX = 0>
+template <int ST, int KFIX = 0, int Y8_FMT = 0>
 inline void launchF16ZeroY192x96(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 192, BN = 96, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
@@ -3520,6 +3548,14 @@ inline void launchF16ZeroY192x96(const half* x, const half* wKMajorPerm32, half*
   dim3 gr((unsigned)(N / BN), (unsigned)((M + BM - 1) / BM));
   static const bool hacc192x96 = !(getenv("AF3_DG_HACC_192X96") && !atoi(getenv("AF3_DG_HACC_192X96")));
   const bool useCl = zyCl12On() && (gr.x % 2) == 0;
+  if constexpr (Y8_FMT > 0) {
+    static LF_TLS bool attrY = false;
+    auto fn = f16ZeroY192x96K<ST, KFIX, true, Y8_FMT>;
+    if (!attrY) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrY = true; }
+    if (useCl) pdlLaunchCl2D(fn, gr, dim3(2, 1, 1), dim3(384), smem, p);
+    else       pdlLaunch(fn, gr, dim3(384), smem, p);
+    return;
+  }
   if (hacc192x96 && dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16ZeroY192x96K<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
@@ -3801,7 +3837,7 @@ f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
 
 // 2-WG FP16 X @ W^T (BM=128, BN=192, BK=64, ST=4, 256 thr, 164 KiB SMEM) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
 // At L=200 QKVG (M=1008, N=3072): 8 x 16 = 128 CTAs (97% SM fill vs 96 CTAs for 128x256; -25% per-CTA work, Claude ncu).
-template <int ST, int KFIX = 0, bool HACC = false>
+template <int ST, int KFIX = 0, bool HACC = false, int Y8_FMT = 0>
 __global__ void __launch_bounds__(256, 1)
 f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3908,19 +3944,24 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      if constexpr (HACC) {
-        dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
+      if constexpr (HACC && Y8_FMT > 0) {
+        half* dst8 = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.N + n0 + tig * 8);
+        dgStoreAndCheck<6, Y8_FMT>(dst8, acc, side ? 1 : 0, row, p.liveM);
       } else {
-        const int o = side ? 2 : 0;
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        if constexpr (HACC) {
+          dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
+        } else {
+          const int o = side ? 2 : 0;
 #pragma unroll
-        for (int gg = 0; gg < 6; ++gg) {
-          const int b = gg * 16;
-          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          for (int gg = 0; gg < 6; ++gg) {
+            const int b = gg * 16;
+            const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+            const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+            const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+            const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          }
         }
       }
     }
@@ -5387,12 +5428,25 @@ inline void launchF16ZeroY2WgN96(const half* x, const half* wKMajorPerm32, half*
   pdlLaunchCl2D(f16ZeroY2WgN96K<ST, KFIX, false>, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(256), smem, p);
 }
 
-template <int ST, int KFIX = 0>
+template <int ST, int KFIX = 0, int Y8_FMT = 0>
 inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 128, BN = 192, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   const bool useCl = zyCl12On() && N == 768 && (gr.y % 2) == 0;
+  if constexpr (Y8_FMT > 0) {
+    static LF_TLS bool attrY = false;
+    auto fn = f16Tile192ZeroYK<ST, KFIX, true, Y8_FMT>;
+    if (!attrY) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrY = true; }
+    F16N256P p{};
+    p.warm = wKMajorPerm32;
+    makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
+    makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
+    p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+    if (useCl) pdlLaunchCl2D(fn, gr, dim3(1, 2, 1), dim3(256), smem, p);
+    else       pdlLaunch(fn, gr, dim3(256), smem, p);
+    return;
+  }
   if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
@@ -5422,7 +5476,7 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
 //  being the kernel two back, which the one before waited for before letting dependents start. So nothing waits at the start and
 //  this grid's blocks run beside that kernel's on whatever SMs it leaves free; each block waits for it at its END instead, so
 //  that the kernel after this one, which waits for this grid alone, still finds both finished)
-template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false>
+template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false, bool FUSE_RES = false, bool HACC8 = false, int Y8_FMT = 0>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -5807,6 +5861,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       if (row < p.M) {
         const bool live = row < lm;
         half* dst = p.out + (size_t)row * (BLK ? p.ldOut : p.N) + n0 + tig * 8;
+        uint8_t* dst8 = reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.N + n0 + tig * 8;
         if constexpr (BN == 256) {
 #pragma unroll
           for (int gg = 0; gg < 4; ++gg) {
@@ -5819,8 +5874,13 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
               if (live) ovfBits |= dg90_exp_carry2(y0) | dg90_exp_carry2(y1) | dg90_exp_carry2(y2) | dg90_exp_carry2(y3)
                                  | dg90_exp_carry2(z0) | dg90_exp_carry2(z1) | dg90_exp_carry2(z2) | dg90_exp_carry2(z3);
             }
-            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
-            *reinterpret_cast<uint4*>(dst + 128 + gg * 32) = make_uint4(z0, z1, z2, z3);
+            if constexpr (Y8_FMT > 0 && !QK8 && !BLK) {
+              *reinterpret_cast<uint2*>(dst8 + gg * 32)       = dgCvt4H2ToY8<Y8_FMT>(y0, y1, y2, y3);
+              *reinterpret_cast<uint2*>(dst8 + 128 + gg * 32) = dgCvt4H2ToY8<Y8_FMT>(z0, z1, z2, z3);
+            } else {
+              *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
+              *reinterpret_cast<uint4*>(dst + 128 + gg * 32) = make_uint4(z0, z1, z2, z3);
+            }
           }
         } else {
           constexpr int NG = BN / 32;
@@ -5832,7 +5892,11 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
             if constexpr (!QK8 && !BLK) {
               if (live) ovfBits |= dg90_exp_carry2(y0) | dg90_exp_carry2(y1) | dg90_exp_carry2(y2) | dg90_exp_carry2(y3);
             }
-            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
+            if constexpr (Y8_FMT > 0 && !QK8 && !BLK) {
+              *reinterpret_cast<uint2*>(dst8 + gg * 32) = dgCvt4H2ToY8<Y8_FMT>(y0, y1, y2, y3);
+            } else {
+              *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
+            }
           }
         }
       }
@@ -6012,7 +6076,7 @@ inline bool hacc8ScaleOk(float s, float lo = 0x1p-24f, float hi = 1.0f) {
   return std::isfinite(s) && a >= lo && a <= hi;
 }
 
-template <int NW, int BN, int ST, int KFIX = 0>
+template <int NW, int BN, int ST, int KFIX = 0, int Y8_FMT = 0>
 inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, float alpha, int liveM = -1) {
   constexpr int BM = 64 * NW, BK = 128;
   constexpr int smem = ST * (BM + BN) * BK + 128;
@@ -6026,6 +6090,17 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha; p.liveM = lm;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   const bool nf = zyNFastOn() && N == 768 && M > N && ((gr.y & 1u) != 0u); p.nFast = nf ? 1 : 0;
+  if constexpr (Y8_FMT > 0) {
+    fl90::PV_HACC_USED = true; p.pvOvf = fl90::pvOvfPtr(); p.pvDiag = fl90::diffHacc8OvfPtr(); p.forceInf = tri90::diffHacc8ForceMask();
+    static LF_TLS bool attrY = false;
+    using KFnY = decltype(&fp8ZeroYTileK<NW, BN, ST, KFIX, false, false, false, false, true, Y8_FMT>);
+    KFnY fn = fp8ZeroYTileK<NW, BN, ST, KFIX, false, false, false, false, true, Y8_FMT>;
+    if (!attrY) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrY = true; }
+    if (nf)                                 pdlLaunch(fn, dim3(gr.y, gr.x), dim3(128 * NW), smem, p);
+    else if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fn, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
+    else                                    pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
+    return;
+  }
   if (hacc8) {
     fl90::PV_HACC_USED = true; p.pvOvf = fl90::pvOvfPtr(); p.pvDiag = fl90::diffHacc8OvfPtr(); p.forceInf = tri90::diffHacc8ForceMask();
     static LF_TLS bool attrH = false;
@@ -8654,6 +8729,42 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
     if (z8_4192 && ((M + 255) / 256) * 4 <= smCount()) launchFp8ZeroYTile<4, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha, liveM);
     else                                               launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha, liveM);
   }
+}
+// (#1238, AF3_DIFF_Y8=1 e5m2 / 2 e4m3 x0.25, default off): narrow 1-byte y storage for non-FUSE_RES Out/Down (M >= 2500).
+template <int KFIX>
+inline bool runFp8ZyY8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, int liveM, int fmt) {
+  if (fmt != 1 && fmt != 2) return false;
+  if (M < 2500 || zy8N96(M) || M <= 1408 || use522Ct8(M)) return false;
+  const int lm = (liveM > 0 && liveM < M) ? liveM : M;
+  if (!(hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(lm))) return false;
+  auto go = [&](auto fmtTag) -> bool {
+    constexpr int F = decltype(fmtTag)::value;
+    if (((M + 191) / 192) * 8 <= smCount()) { launchFp8ZeroYTile<3,  96, 6, KFIX, F>(x8, w8Perm32, out, M, 768, KFIX, alpha, liveM); return true; }
+    if (((M + 127) / 128) * 4 <= smCount()) { launchFp8ZeroYTile<2, 192, 5, KFIX, F>(x8, w8Perm32, out, M, 768, KFIX, alpha, liveM); return true; }
+    if (((M + 127) / 128) * 3 <= smCount()) { launchFp8ZeroYTile<2, 256, 4, KFIX, F>(x8, w8Perm32, out, M, 768, KFIX, alpha, liveM); return true; }
+    return false;
+  };
+  return (fmt == 1) ? go(std::integral_constant<int, 1>{}) : go(std::integral_constant<int, 2>{});
+}
+template <int KFIX>
+inline bool runF16ZyY8(const half* x, const half* wPerm32, half* out, int M, int liveM, int fmt) {
+  if (fmt != 1 && fmt != 2) return false;
+  if (M < 2500 || useZy64x96(M) || M <= 1408 || use522Ct16(M) || !dgHaccOn(M, 768)) return false;
+  static const bool hacc192x96 = !(getenv("AF3_DG_HACC_192X96") && !atoi(getenv("AF3_DG_HACC_192X96")));
+  auto go = [&](auto fmtTag) -> bool {
+    constexpr int F = decltype(fmtTag)::value;
+    if (useZy192(M)) {
+      if (!hacc192x96) return false;
+      launchF16ZeroY192x96<6, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
+      return true;
+    }
+    if (((M + 127) / 128) * 4 <= smCount()) {
+      launchF16Tile192<5, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
+      return true;
+    }
+    return false;
+  };
+  return (fmt == 1) ? go(std::integral_constant<int, 1>{}) : go(std::integral_constant<int, 2>{});
 }
 // Weight-resident X-as-A whole-unit-turn persistent strip GEMM + FUSE_RES for FP8 (8a2) diffusion Out (K=768, N=768)
 // and Down (K=1536, N=768) at BN=128 (6x22=132 CTAs on 132 SMs, replacing the 111-CTA dark-SM 3-WG BN=256 grid at M>=6400):
