@@ -842,6 +842,22 @@ struct TriKeyPlan {
   size_t fCap = 0;
 };
 inline LF_TLS TriKeyPlan TRI_KEY_PLAN;
+struct CoccFoldState {
+  bool valid = false;
+  int n = 0;
+  bool hasNA = false;
+  bool hasWeakIface = false;
+  float minChainCocc = 1.f;
+  double coccMs = 0.0;
+  std::vector<uint8_t> stdProt;
+  std::vector<int> chainIdOf;
+  std::vector<int> chainStart, chainEnd;
+  std::vector<std::vector<float>> chainCocc;
+  std::vector<float> pureScore;
+  std::vector<float> chainPct;
+  std::vector<float> baseScore;
+};
+inline LF_TLS CoccFoldState COCC_FOLD;
 inline LF_TLS bool TRI_KEY_PASS = false;
 inline LF_TLS unsigned TRI_KEY_CALLS = 0;
 inline LF_TLS const uint8_t* TRI_KEY_FUSED_IRREG = nullptr;

@@ -12362,7 +12362,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const half* biasUse = bias;
   int biasD0 = stride, biasD1 = n;
   if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
-    const int tkG = triKeyGroupFor(n);
+    const int tkG = (TRI_KEY_PASS && TRI_KEY_PLAN.ready && TRI_KEY_PLAN.kg > 0) ? TRI_KEY_PLAN.kg : triKeyGroupFor(n);
     if (tkFusedIrreg != nullptr && TRI_KEY_PASS && TRI_KEY_PLAN.ready && TRI_KEY_PLAN.fusedReady && TRI_KEY_PLAN.n == n && heads == 4 && rows == (size_t)n && GATE_OUT.in) {
       const int tM = TRI_KEY_PLAN.tM;
       const int regKm = (TRI_KEY_PLAN.kg == 8 ? 8 : 16) * TRI_KEY_PLAN.nReg;

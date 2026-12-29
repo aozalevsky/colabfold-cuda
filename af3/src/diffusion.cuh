@@ -818,6 +818,31 @@ inline double tomaSigma() {
   }();
   return v;
 }
+inline bool batchHasNucleicAcid() {
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  if (isDna) {
+    const size_t L = M.len("batch.isDna");
+    for (size_t i = 0; i < L; ++i) if (isDna[i]) return true;
+  }
+  if (isRna) {
+    const size_t L = M.len("batch.isRna");
+    for (size_t i = 0; i < L; ++i) if (isRna[i]) return true;
+  }
+  return false;
+}
+inline double effectiveTomaSigma() {
+  double v = tomaSigma();
+  static const double naSig = getenv("AF3_TOMA_NA_SIGMA") ? atof(getenv("AF3_TOMA_NA_SIGMA")) : 0.0;
+  if (naSig > 0.0 && batchHasNucleicAcid()) v = std::max(v, naSig);
+  return v;
+}
+inline double effectiveAtomTomaSigma() {
+  double v = atom_toma::sigma();
+  static const double naSig = getenv("AF3_ATOM_TOMA_NA_SIGMA") ? atof(getenv("AF3_ATOM_TOMA_NA_SIGMA")) : 0.0;
+  if (naSig > 0.0 && batchHasNucleicAcid()) v = std::max(v, naSig);
+  return v;
+}
 inline int tomaKeepEnds() {
   static const int v = getenv("AF3_TOMA_KEEP_ENDS") ? atoi(getenv("AF3_TOMA_KEEP_ENDS")) : 1;
   return v;
@@ -6298,8 +6323,12 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
     }
     fullRealCount += realCnt;
     if (realCnt == 0) continue;
+    static const int atomaCocc = getenv("AF3_ATOM_TOMA_COCC") ? atoi(getenv("AF3_ATOM_TOMA_COCC")) : 0;
+    static const float atomaCoccKeep = getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.90f) : 0.30f;
+    const bool atomaProtCocc = (atomaCocc > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n &&
+                                fl90::COCC_FOLD.chainPct[t] >= (1.f - atomaCoccKeep));
     // Require a live, unmasked CA anchor to merge; missing/masked CA falls back cleanly to 1:1!
-    if (!idMode && isStdProt(t) && realCnt >= 2 && caSlot >= 0) {
+    if (!idMode && isStdProt(t) && !atomaProtCocc && realCnt >= 2 && caSlot >= 0) {
       const int repA = t * dense + caSlot;
       h_repAtom[t] = repA;
       h_isMerged[t] = 1;
@@ -7324,16 +7353,56 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
       pEnd = segEnd - 1;
     }
     static const int grp = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
-    while (grp > 2 && p + grp <= pEnd) {
-      const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
-      for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
-      ++pairs; p += grp;
-    }
-    while (p + 1 < pEnd) {
-      const int m = (int)h_m0.size();
-      h_m0.push_back(p); h_m1.push_back(p + 1);
-      h_tok2m[p] = m; h_tok2m[p + 1] = m;
-      ++pairs; p += 2;
+    static const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
+    static const float tomaCoccKeep = getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.90f) : 0.30f;
+    static const float tomaCoccKeep2 = getenv("AF3_TOMA_COCC_KEEP2") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP2")), 0.f, 0.90f) : 0.25f;
+    const bool useTomaCocc = (tomaCocc > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n);
+    if (!useTomaCocc) {
+      while (grp > 2 && p + grp <= pEnd) {
+        const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
+        for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
+        ++pairs; p += grp;
+      }
+      while (p + 1 < pEnd) {
+        const int m = (int)h_m0.size();
+        h_m0.push_back(p); h_m1.push_back(p + 1);
+        h_tok2m[p] = m; h_tok2m[p + 1] = m;
+        ++pairs; p += 2;
+      }
+    } else {
+      auto tokMaxG = [&](int idx) -> int {
+        const float pct = fl90::COCC_FOLD.chainPct[idx];
+        if (pct >= (1.f - tomaCoccKeep)) return 1;
+        if (tomaCocc >= 2 && pct >= (1.f - tomaCoccKeep - tomaCoccKeep2)) return std::min(grp, 2);
+        return grp;
+      };
+      while (p < pEnd) {
+        const int mg = tokMaxG(p);
+        if (mg <= 1) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+          ++singles; ++p;
+          continue;
+        }
+        int runEnd = p + 1;
+        while (runEnd < pEnd && tokMaxG(runEnd) == mg) ++runEnd;
+        while (mg > 2 && p + mg <= runEnd) {
+          const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + mg - 1);
+          for (int q = 0; q < mg; ++q) h_tok2m[p + q] = m;
+          ++pairs; p += mg;
+        }
+        while (p + 1 < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(p + 1);
+          h_tok2m[p] = m; h_tok2m[p + 1] = m;
+          ++pairs; p += 2;
+        }
+        while (p < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+          ++singles; ++p;
+        }
+      }
     }
     while (p < segEnd) {
       const int m = (int)h_m0.size();

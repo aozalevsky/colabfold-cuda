@@ -993,6 +993,663 @@ static int foldMain(int argc, char** argv) {
     }
     if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
+    // (#1223b + C^occ v2: fast strided host C^occ (<2ms, shared with diffusion/confidence via fl90::COCC_FOLD),
+    //  modes 1..5 preserved + mode 6 tile-aligned fusedReady=1 C^occ + AF3_TRIA_C2F coarse-to-fine multi-pass)
+    const int tkCoccMode = getenv("AF3_TRIA_COCC") ? atoi(getenv("AF3_TRIA_COCC")) : 0;
+    const float tkCoccKeep = getenv("AF3_TRIA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TRIA_COCC_KEEP")), 0.f, 0.85f) : (tkCoccMode == 6 ? 0.35f : 0.30f);
+    const float tkCoccKeep2 = getenv("AF3_TRIA_COCC_KEEP2") ? std::clamp((float)atof(getenv("AF3_TRIA_COCC_KEEP2")), 0.f, 0.85f) : 0.25f;
+    const int tkCoccSmooth = getenv("AF3_TRIA_COCC_SMOOTH") ? atoi(getenv("AF3_TRIA_COCC_SMOOTH")) : 1;
+    const int tkCoccPeel = getenv("AF3_TRIA_COCC_PEEL") ? atoi(getenv("AF3_TRIA_COCC_PEEL")) : 1;
+    const int tkCoccPure = getenv("AF3_TRIA_COCC_PURE") ? atoi(getenv("AF3_TRIA_COCC_PURE")) : 0;
+    const int tkCoccTrace = getenv("AF3_TRIA_COCC_TRACE") ? atoi(getenv("AF3_TRIA_COCC_TRACE")) : (tkCoccMode > 0 ? 1 : 0);
+    const float tkCoccPThr = getenv("AF3_TRIA_COCC_PTHR") ? (float)atof(getenv("AF3_TRIA_COCC_PTHR")) : 0.08f;
+    const int tkCoccCapG = getenv("AF3_TRIA_COCC_CAPG") ? atoi(getenv("AF3_TRIA_COCC_CAPG")) : 4;
+    const float tkCoccPairW = getenv("AF3_TRIA_COCC_PAIRW") ? (float)atof(getenv("AF3_TRIA_COCC_PAIRW")) : 2.5f;
+    const int coccPMax = getenv("AF3_COCC_PMAX") ? std::clamp(atoi(getenv("AF3_COCC_PMAX")), 128, 16384) : 2048;
+    // Mode 6 (tile-aligned fusedReady=1) knobs
+    const float tkTileIrregFrac = getenv("AF3_TRIA_COCC_IRREG_FRAC") ? std::clamp((float)atof(getenv("AF3_TRIA_COCC_IRREG_FRAC")), 0.f, 0.95f) : 0.40f;
+    const int tkMinReg = getenv("AF3_TRIA_COCC_MIN_REG") ? std::max(4, atoi(getenv("AF3_TRIA_COCC_MIN_REG"))) : 4;
+    const int tkAlignReg = getenv("AF3_TRIA_COCC_ALIGN_REG") ? atoi(getenv("AF3_TRIA_COCC_ALIGN_REG")) : 0;
+    const int tkTileMetric = getenv("AF3_TRIA_COCC_TILE_METRIC") ? atoi(getenv("AF3_TRIA_COCC_TILE_METRIC")) : 0;
+    const int tkIrregG = getenv("AF3_TRIA_COCC_IRREG_G") ? std::clamp(atoi(getenv("AF3_TRIA_COCC_IRREG_G")), 1, 8) : 2;
+    const int tkCoccGate = getenv("AF3_TRIA_COCC_GATE") ? atoi(getenv("AF3_TRIA_COCC_GATE")) : (fl90::triKeyExplicitEnv() ? 0 : 1);
+    const int tkCoccGateC = getenv("AF3_TRIA_COCC_GATE_C") ? atoi(getenv("AF3_TRIA_COCC_GATE_C")) : 300;
+    // Coarse-to-fine multi-pass knobs (only with tkCoccMode == 6)
+    const int tkC2fSplit = (tkCoccMode == 6 && getenv("AF3_TRIA_C2F")) ? atoi(getenv("AF3_TRIA_C2F")) : 0;
+    const int tkC2fG0 = getenv("AF3_TRIA_C2F_G0") ? atoi(getenv("AF3_TRIA_C2F_G0")) : ((t.n >= 768) ? 8 : 4);
+    const float tkC2fIrreg0 = getenv("AF3_TRIA_C2F_IRREG0") ? std::clamp((float)atof(getenv("AF3_TRIA_C2F_IRREG0")), 0.f, 0.95f) : 0.20f;
+    const int tkC2fIrregG0 = getenv("AF3_TRIA_C2F_IRREG_G0") ? std::clamp(atoi(getenv("AF3_TRIA_C2F_IRREG_G0")), 1, 8) : 4;
+    const int tkC2fG1 = getenv("AF3_TRIA_C2F_G1") ? atoi(getenv("AF3_TRIA_C2F_G1")) : 4;
+    const float tkC2fIrreg1 = getenv("AF3_TRIA_C2F_IRREG1") ? std::clamp((float)atof(getenv("AF3_TRIA_C2F_IRREG1")), 0.f, 0.95f) : tkTileIrregFrac;
+    const int tkC2fIrregG1 = getenv("AF3_TRIA_C2F_IRREG_G1") ? std::clamp(atoi(getenv("AF3_TRIA_C2F_IRREG_G1")), 1, 8) : tkIrregG;
+    bool c2fSwitched = false;
+
+    const bool anyCoccWanted = lfmath::allowToma() && (
+        tkCoccMode > 0 ||
+        (getenv("AF3_TOMA_COCC") && atoi(getenv("AF3_TOMA_COCC")) > 0) ||
+        (getenv("AF3_ATOM_TOMA_COCC") && atoi(getenv("AF3_ATOM_TOMA_COCC")) > 0) ||
+        (getenv("AF3_CONF_TOMA_COCC") && atoi(getenv("AF3_CONF_TOMA_COCC")) > 0));
+
+    // Step 0: Populate shared fl90::COCC_FOLD once per fold (<2ms via strided Puse <= 2048)
+    auto& coccCtx = fl90::COCC_FOLD;
+    coccCtx = fl90::CoccFoldState{};
+    int coccBaseG = 4;
+    if (anyCoccWanted) {
+      auto coccT0 = clock();
+      const int n = t.n;
+      const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+      const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+      const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
+      const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+      const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+      const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+      const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+      auto isLive = [&](int i) -> bool { return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f; };
+
+      coccCtx.valid = true;
+      coccCtx.n = n;
+      coccCtx.stdProt.assign(n, 0);
+      coccCtx.chainIdOf.assign(n, -1);
+      bool hasNA = false;
+      for (int i = 0; i < n; ++i) {
+        if ((isDna && isDna[i]) || (isRna && isRna[i])) hasNA = true;
+        const bool sp = isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) &&
+                        !(isRna && isRna[i]) && !(isMod && isMod[i]);
+        coccCtx.stdProt[i] = sp ? 1 : 0;
+      }
+      coccCtx.hasNA = hasNA;
+      if (asymId) {
+        int i = 0;
+        while (i < n) {
+          if (!coccCtx.stdProt[i]) { ++i; continue; }
+          int segEnd = i + 1;
+          const int ch = asymId[i];
+          while (segEnd < n && coccCtx.stdProt[segEnd] && asymId[segEnd] == ch) ++segEnd;
+          const int cid = (int)coccCtx.chainStart.size();
+          coccCtx.chainStart.push_back(i);
+          coccCtx.chainEnd.push_back(segEnd);
+          for (int k = i; k < segEnd; ++k) coccCtx.chainIdOf[k] = cid;
+          i = segEnd;
+        }
+      }
+      const int nCh = (int)coccCtx.chainStart.size();
+
+      int P = 0;
+      const int32_t* msaPacked = M.has("batch.msaPacked") ? M.i("batch.msaPacked") : nullptr;
+      const int* msaCodes = (!msaPacked && M.has("batch.msa")) ? M.i("batch.msa") : nullptr;
+      const float* msaMask = (!msaPacked && M.has("batch.msaMask")) ? M.f("batch.msaMask") : nullptr;
+      if (msaPacked && M.len("batch.msaPacked") >= (size_t)n) P = (int)(M.len("batch.msaPacked") / (size_t)n);
+      else if (msaCodes && M.len("batch.msa") >= (size_t)n) P = (int)(M.len("batch.msa") / (size_t)n);
+      const int Puse = std::min(P, coccPMax);
+      const int nWords = (Puse + 63) / 64;
+
+      std::vector<uint64_t> occ((size_t)n * (size_t)std::max(1, nWords), 0ull);
+      std::vector<float> wDiag(n, 1.f);
+      if (Puse > 0 && (msaPacked || msaCodes)) {
+        const int Phead = (P <= Puse) ? Puse : std::min(Puse / 4, P);
+        const int Ptail = Puse - Phead;
+        const int Prem = P - Phead;
+        for (int r = 0; r < Puse; ++r) {
+          const int srcR = (r < Phead) ? r : (Phead + (int)((int64_t)(r - Phead) * Prem / std::max(1, Ptail)));
+          const int w = r >> 6;
+          const uint64_t bit = 1ull << (r & 63);
+          if (msaPacked) {
+            const int32_t* row = msaPacked + (size_t)srcR * (size_t)n;
+            for (int i = 0; i < n; ++i) {
+              if (!coccCtx.stdProt[i]) continue;
+              const int32_t v = row[i];
+              if (v & 0x10000) {
+                const int c = (int8_t)(v & 0xff);
+                if (c >= 0 && c < 20) occ[(size_t)i * nWords + w] |= bit;
+              }
+            }
+          } else {
+            const int* row = msaCodes + (size_t)srcR * (size_t)n;
+            const float* mrow = msaMask ? (msaMask + (size_t)srcR * (size_t)n) : nullptr;
+            for (int i = 0; i < n; ++i) {
+              if (!coccCtx.stdProt[i]) continue;
+              if ((!mrow || mrow[i] > 0.f) && row[i] >= 0 && row[i] < 20) occ[(size_t)i * nWords + w] |= bit;
+            }
+          }
+        }
+        for (int i = 0; i < n; ++i) {
+          if (!coccCtx.stdProt[i]) continue;
+          int cnt = 0;
+          const uint64_t* oi = occ.data() + (size_t)i * nWords;
+          for (int w = 0; w < nWords; ++w) cnt += __builtin_popcountll(oi[w]);
+          wDiag[i] = (float)std::max(1, cnt);
+        }
+      }
+      auto coccPair = [&](int i, int j) -> float {
+        if (nWords <= 0 || Puse <= 0) return (coccCtx.chainIdOf[i] == coccCtx.chainIdOf[j]) ? 1.f : 0.f;
+        const uint64_t* oi = occ.data() + (size_t)i * nWords;
+        const uint64_t* oj = occ.data() + (size_t)j * nWords;
+        int inter = 0;
+        for (int w = 0; w < nWords; ++w) inter += __builtin_popcountll(oi[w] & oj[w]);
+        return (float)inter / sqrtf(wDiag[i] * wDiag[j]);
+      };
+
+      std::vector<float> locCoh(n, 1.f), wcholRes(n, 0.f), covDip(n, 0.f);
+      std::vector<int> chainCorePivot(nCh, -1);
+      float winBuf[33];
+      for (int c = 0; c < nCh; ++c) {
+        const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c], L = b - a;
+        std::vector<float> adj(std::max(1, L), 1.f);
+        for (int j = 0; j + 1 < L; ++j) adj[j] = coccPair(a + j, a + j + 1);
+        for (int j = 0; j < L; ++j) {
+          const int i = a + j;
+          float mn = 1.f;
+          if (j > 0) mn = std::min(mn, adj[j - 1]);
+          if (j + 1 < L) mn = std::min(mn, adj[j]);
+          locCoh[i] = mn;
+          const int lo = std::max(a, i - 16), hi = std::min(b, i + 17);
+          const int wLen = hi - lo;
+          for (int u = 0; u < wLen; ++u) winBuf[u] = wDiag[lo + u];
+          const int k90 = (int)(0.9f * (wLen - 1));
+          std::nth_element(winBuf, winBuf + k90, winBuf + wLen);
+          covDip[i] = std::max(0.f, 1.f - wDiag[i] / std::max(1.f, winBuf[k90]));
+        }
+        const int rank = std::clamp((L + 89) / 90, 1, 4);
+        std::vector<double> d(L, 1.0);
+        std::vector<double> Lmat((size_t)L * rank, 0.0);
+        for (int r = 0; r < rank; ++r) {
+          int pLoc = -1; double bestSc = -1.0;
+          for (int j = 0; j < L; ++j) {
+            const double sc = d[j] * (double)wDiag[a + j];
+            if (sc > bestSc) { bestSc = sc; pLoc = j; }
+          }
+          if (pLoc < 0 || d[pLoc] <= 0.05) break;
+          if (r == 0) chainCorePivot[c] = a + pLoc;
+          const double s = sqrt(d[pLoc]);
+          for (int j = 0; j < L; ++j) {
+            double v = (j == pLoc) ? 1.0 : (double)coccPair(a + j, a + pLoc);
+            for (int k = 0; k < r; ++k) v -= Lmat[(size_t)j * rank + k] * Lmat[(size_t)pLoc * rank + k];
+            v /= s;
+            Lmat[(size_t)j * rank + r] = v;
+            d[j] = std::max(0.0, d[j] - v * v);
+          }
+        }
+        for (int j = 0; j < L; ++j) wcholRes[a + j] = (float)d[j];
+      }
+
+      coccCtx.chainCocc.assign(nCh, std::vector<float>(nCh, 1.f));
+      coccCtx.minChainCocc = 1.f;
+      for (int c1 = 0; c1 < nCh; ++c1) {
+        for (int c2 = c1 + 1; c2 < nCh; ++c2) {
+          const int p1 = chainCorePivot[c1] >= 0 ? chainCorePivot[c1] : coccCtx.chainStart[c1];
+          const int p2 = chainCorePivot[c2] >= 0 ? chainCorePivot[c2] : coccCtx.chainStart[c2];
+          const float val = coccPair(p1, p2);
+          coccCtx.chainCocc[c1][c2] = coccCtx.chainCocc[c2][c1] = val;
+          coccCtx.minChainCocc = std::min(coccCtx.minChainCocc, val);
+        }
+      }
+      coccCtx.hasWeakIface = hasNA || (nCh >= 2 && coccCtx.minChainCocc < 0.05f);
+
+      coccCtx.pureScore.assign(n, 0.f);
+      for (int i = 0; i < n; ++i) {
+        if (!coccCtx.stdProt[i]) continue;
+        coccCtx.pureScore[i] = 3.0f * (1.f - locCoh[i]) + wcholRes[i] + covDip[i];
+      }
+      if (tkCoccSmooth) {
+        std::vector<float> sm = coccCtx.pureScore;
+        for (int c = 0; c < nCh; ++c) {
+          const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c];
+          for (int i = a; i < b; ++i) {
+            const float l = (i > a) ? coccCtx.pureScore[i - 1] : coccCtx.pureScore[i];
+            const float r = (i + 1 < b) ? coccCtx.pureScore[i + 1] : coccCtx.pureScore[i];
+            sm[i] = 0.25f * l + 0.5f * coccCtx.pureScore[i] + 0.25f * r;
+          }
+        }
+        coccCtx.pureScore.swap(sm);
+      }
+
+      coccCtx.chainPct.assign(n, 0.f);
+      for (int c = 0; c < nCh; ++c) {
+        const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c], L = b - a;
+        std::vector<int> idx(L);
+        for (int j = 0; j < L; ++j) idx[j] = a + j;
+        std::sort(idx.begin(), idx.end(), [&](int x, int y) { return coccCtx.pureScore[x] < coccCtx.pureScore[y]; });
+        const float denom = (float)std::max(1, L - 1);
+        for (int k = 0; k < L; ++k) coccCtx.chainPct[idx[k]] = (float)k / denom;
+      }
+
+      if (tkCoccMode == 2 || (tkCoccMode == 3 && !tkCoccPure) || (tkCoccMode == 5 && !tkCoccPure)) {
+        std::vector<float> ent(n, 0.f), delV(n, 0.f), oneMinusCoh(n, 0.f);
+        for (int i = 0; i < n; ++i) oneMinusCoh[i] = 1.f - locCoh[i];
+        const float* prof = (M.has("batch.profile") && M.len("batch.profile") >= (size_t)n * 31) ? M.f("batch.profile") : nullptr;
+        const float* delM = (M.has("batch.deletionMean") && M.len("batch.deletionMean") >= (size_t)n) ? M.f("batch.deletionMean") : nullptr;
+        for (int i = 0; i < n; ++i) {
+          if (!coccCtx.stdProt[i]) continue;
+          if (delM) delV[i] = delM[i];
+          if (prof) {
+            float sum = 0.f;
+            for (int k = 0; k < 20; ++k) sum += std::max(0.f, prof[(size_t)i * 31 + k]);
+            if (sum > 1e-6f) {
+              float h = 0.f;
+              for (int k = 0; k < 20; ++k) {
+                const float pk = prof[(size_t)i * 31 + k] / sum;
+                if (pk > 1e-7f) h -= pk * logf(pk);
+              }
+              ent[i] = h;
+            }
+          }
+        }
+        auto zChain = [&](const std::vector<float>& x, int a, int b, std::vector<float>& out) {
+          const int L = b - a;
+          double mean = 0.0;
+          for (int i = a; i < b; ++i) mean += x[i];
+          mean /= std::max(1, L);
+          double var = 0.0;
+          for (int i = a; i < b; ++i) { const double d = x[i] - mean; var += d * d; }
+          const double invSd = 1.0 / (sqrt(var / std::max(1, L)) + 1e-6);
+          for (int i = a; i < b; ++i) out[i] = (float)((x[i] - mean) * invSd);
+        };
+        std::vector<float> zCoh(n, 0.f), zChol(n, 0.f), zDip(n, 0.f), zEnt(n, 0.f), zDel(n, 0.f);
+        for (int c = 0; c < nCh; ++c) {
+          const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c];
+          zChain(oneMinusCoh, a, b, zCoh); zChain(wcholRes, a, b, zChol);
+          zChain(covDip, a, b, zDip); zChain(ent, a, b, zEnt); zChain(delV, a, b, zDel);
+        }
+        coccCtx.baseScore.assign(n, 0.f);
+        for (int i = 0; i < n; ++i)
+          if (coccCtx.stdProt[i]) coccCtx.baseScore[i] = zCoh[i] + zChol[i] + 0.5f * zDip[i] + 1.5f * zEnt[i] + 1.5f * zDel[i];
+        if (tkCoccSmooth) {
+          std::vector<float> sm = coccCtx.baseScore;
+          for (int c = 0; c < nCh; ++c) {
+            const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c];
+            for (int i = a; i < b; ++i) {
+              const float l = (i > a) ? coccCtx.baseScore[i - 1] : coccCtx.baseScore[i];
+              const float r = (i + 1 < b) ? coccCtx.baseScore[i + 1] : coccCtx.baseScore[i];
+              sm[i] = 0.25f * l + 0.5f * coccCtx.baseScore[i] + 0.25f * r;
+            }
+          }
+          coccCtx.baseScore.swap(sm);
+        }
+      } else {
+        coccCtx.baseScore = coccCtx.pureScore;
+      }
+      coccCtx.coccMs = ms(coccT0, clock());
+    }
+
+    // Legacy modes 1..5 plan builder (preserved)
+    auto buildCoccPlan = [&](const std::vector<float>& tokScore, const std::vector<uint8_t>& isProt1,
+                             const std::vector<uint8_t>& maxGPerTok, int tkG, const char* tag) {
+      const int n = coccCtx.n;
+      const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+      auto isStdProt = [&](int i) -> bool { return coccCtx.stdProt[i] != 0; };
+      const int origTiles = (n + 63) / 64;
+      const int lastOrig = (n - 1) % 64 + 1;
+      const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : 64;
+
+      std::vector<int> h_m0, h_m1;
+      h_m0.reserve(n); h_m1.reserve(n);
+      if (tkG == 1 || !asymId) {
+        for (int i = 0; i < n; ++i) { h_m0.push_back(i); h_m1.push_back(i); }
+      } else {
+        int i = 0;
+        while (i < n) {
+          if (!isStdProt(i)) { h_m0.push_back(i); h_m1.push_back(i); ++i; continue; }
+          int segEnd = i + 1;
+          const int ch = asymId[i];
+          while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+          const int segLen = segEnd - i;
+          int p = i, pEnd = segEnd;
+          if (segLen >= 2) { h_m0.push_back(p); h_m1.push_back(p); ++p; pEnd = segEnd - 1; }
+          while (p < pEnd) {
+            if (isProt1[p] || maxGPerTok[p] <= 1) {
+              h_m0.push_back(p); h_m1.push_back(p); ++p; continue;
+            }
+            const int gLim = std::min(tkG, (int)maxGPerTok[p]);
+            int runEnd = p + 1;
+            while (runEnd < pEnd && !isProt1[runEnd] && (int)maxGPerTok[runEnd] == (int)maxGPerTok[p]) ++runEnd;
+            while (gLim >= 8 && p + 8 <= runEnd) { h_m0.push_back(p); h_m1.push_back(p + 7); p += 8; }
+            while (gLim >= 4 && p + 4 <= runEnd) { h_m0.push_back(p); h_m1.push_back(p + 3); p += 4; }
+            while (p + 1 < runEnd) { h_m0.push_back(p); h_m1.push_back(p + 1); p += 2; }
+            while (p < runEnd) { h_m0.push_back(p); h_m1.push_back(p); ++p; }
+          }
+          while (p < segEnd) { h_m0.push_back(p); h_m1.push_back(p); ++p; }
+          i = segEnd;
+        }
+      }
+      int km = (int)h_m0.size();
+      int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+      if (tkG > 1 && tM < origTiles && tkCoccPeel) {
+        const int capKm = std::min(n, (tM - 1) * 64 + lastW);
+        int slack = capKm - km;
+        if (slack > 0) {
+          std::vector<int> ord;
+          ord.reserve(km);
+          for (int g = 0; g < km; ++g) if (h_m1[g] > h_m0[g]) ord.push_back(g);
+          std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            float sa = -1e9f, sb = -1e9f;
+            for (int k = h_m0[a]; k <= h_m1[a]; ++k) sa = std::max(sa, tokScore[k]);
+            for (int k = h_m0[b]; k <= h_m1[b]; ++k) sb = std::max(sb, tokScore[k]);
+            return sa > sb;
+          });
+          std::vector<int> splitCnt(km, 0);
+          for (int g : ord) {
+            if (slack <= 0) break;
+            const int cnt = h_m1[g] - h_m0[g] + 1;
+            const int gain = std::min(slack, cnt - 1);
+            splitCnt[g] = gain;
+            slack -= gain;
+          }
+          std::vector<int> nm0, nm1; nm0.reserve(capKm); nm1.reserve(capKm);
+          for (int g = 0; g < km; ++g) {
+            const int a = h_m0[g], b = h_m1[g], gain = splitCnt[g];
+            if (gain == 0) { nm0.push_back(a); nm1.push_back(b); }
+            else if (gain == b - a) { for (int k = a; k <= b; ++k) { nm0.push_back(k); nm1.push_back(k); } }
+            else { for (int k = a; k < a + gain; ++k) { nm0.push_back(k); nm1.push_back(k); } nm0.push_back(a + gain); nm1.push_back(b); }
+          }
+          h_m0.swap(nm0); h_m1.swap(nm1); km = (int)h_m0.size();
+        }
+      }
+      auto& pl = fl90::TRI_KEY_PLAN;
+      pl.ready = false; pl.fusedReady = false;
+      if (km > 0 && tM >= 3 && (tkG == 1 || tM < origTiles)) {
+        if ((size_t)km > pl.cap) {
+          if (pl.d_m0) CK(cudaFree(pl.d_m0));
+          if (pl.d_m1) CK(cudaFree(pl.d_m1));
+          CK(cudaMalloc(&pl.d_m0, (size_t)km * sizeof(int)));
+          CK(cudaMalloc(&pl.d_m1, (size_t)km * sizeof(int)));
+          pl.cap = (size_t)km;
+        }
+        CK(cudaMemcpyAsync(pl.d_m0, h_m0.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(pl.d_m1, h_m1.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+        pl.n = n; pl.km = km; pl.kg = tkG; pl.ready = true;
+        const size_t n4 = (size_t)((n + 3) & ~3);
+        const size_t kvNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)tM * 16384u) : (n4 * (size_t)tM * 32768u);
+        const size_t strideMax = (size_t)std::max(gridBiasStride(n), tM * 64);
+        const size_t bNeed = (size_t)4 * (size_t)std::max(n, tM * 64) * strideMax * sizeof(half);
+        (void)fl90::triKeyScratch(0, kvNeed);
+        (void)fl90::triKeyScratch(1, bNeed);
+      }
+      if (tkCoccTrace) {
+        int nProt = 0, n1 = 0, nSingleFinal = 0;
+        for (int i = 0; i < n; ++i) if (coccCtx.stdProt[i]) { ++nProt; if (isProt1[i]) ++n1; }
+        for (int g = 0; g < km; ++g) if (h_m0[g] == h_m1[g] && coccCtx.stdProt[h_m0[g]]) ++nSingleFinal;
+        fprintf(stderr, "[TRIA_COCC:%s] mode=%d n=%d protN=%d kg=%d keep=%.2f n1_sel=%d(%.1f%%) n1_final=%d(%.1f%%) km=%d(%.2fx) tM=%d/%d fused=%d(reg=%d) minChCocc=%.3f weak=%d cocc_ms=%.2f ready=%d\n",
+                tag, tkCoccMode, n, nProt, tkG, tkCoccKeep, n1, nProt ? 100.f * n1 / nProt : 0.f,
+                nSingleFinal, nProt ? 100.f * nSingleFinal / nProt : 0.f, km, n ? (float)km / n : 1.f,
+                tM, origTiles, pl.fusedReady ? 1 : 0, pl.fusedReady ? pl.nReg : 0,
+                coccCtx.minChainCocc, coccCtx.hasWeakIface ? 1 : 0, coccCtx.coccMs, pl.ready ? 1 : 0);
+      }
+    };
+
+    // Mode 6: Tile-Aligned fusedReady=1 Pure C^occ plan builder!
+    auto buildCocc6Plan = [&](int tkG, float irregFrac, int irregG, float keep1Frac, bool applyGate, const char* tag) -> bool {
+      const int n = coccCtx.n;
+      const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+      auto isStdProt = [&](int i) -> bool { return coccCtx.stdProt[i] != 0; };
+      const int origTiles = (n + 63) / 64;
+      const int lastOrig = (n - 1) % 64 + 1;
+      const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : 64;
+      auto& pl = fl90::TRI_KEY_PLAN;
+      pl.ready = false; pl.fusedReady = false;
+
+      if ((tkG != 4 && tkG != 8) || !fl90::triKeyFuseEnv() || !asymId || origTiles < 6) {
+        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 skipped (tkG=%d origTiles=%d)\n", tag, tkG, origTiles);
+        return false;
+      }
+
+      std::vector<int> candReg, bdryIrreg;
+      candReg.reserve(origTiles); bdryIrreg.reserve(origTiles);
+      std::vector<float> tileSc(origTiles, 0.f);
+      for (int tl = 0; tl < origTiles; ++tl) {
+        const int k0 = tl * 64, k1 = k0 + 64;
+        bool cand = (k1 <= n && k0 > 0 && k1 < n);
+        if (cand) {
+          const int ch = asymId[k0];
+          if (!isStdProt(k0 - 1) || asymId[k0 - 1] != ch || !isStdProt(k1) || asymId[k1] != ch) cand = false;
+          for (int k = k0; k < k1 && cand; ++k) if (!isStdProt(k) || asymId[k] != ch) cand = false;
+        }
+        if (cand) {
+          float ps[64], pc[64];
+          float sumPs = 0.f;
+          for (int u = 0; u < 64; ++u) {
+            ps[u] = coccCtx.pureScore[k0 + u];
+            pc[u] = coccCtx.chainPct[k0 + u];
+            sumPs += ps[u];
+          }
+          std::nth_element(ps, ps + 56, ps + 64);
+          std::nth_element(pc, pc + 56, pc + 64);
+          float top8Ps = 0.f, top8Pc = 0.f;
+          for (int u = 56; u < 64; ++u) { top8Ps += ps[u]; top8Pc += pc[u]; }
+          top8Ps *= 0.125f; top8Pc *= 0.125f;
+          const float meanPs = sumPs * (1.f / 64.f);
+          if (tkTileMetric == 1) tileSc[tl] = 0.70f * top8Ps + 0.30f * meanPs;
+          else if (tkTileMetric == 2) tileSc[tl] = top8Pc;
+          else tileSc[tl] = 0.55f * top8Ps + 0.15f * meanPs + 0.30f * top8Pc;
+          candReg.push_back(tl);
+        } else {
+          bdryIrreg.push_back(tl);
+        }
+      }
+
+      const int nCand = (int)candReg.size();
+      if (nCand < 4) {
+        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d nCand=%d < 4 -> skipped\n", tag, n, nCand);
+        return false;
+      }
+
+      std::sort(candReg.begin(), candReg.end(), [&](int a, int b) { return tileSc[a] < tileSc[b]; });
+      int nPromote = (int)lroundf(irregFrac * (float)nCand);
+      int nRegWant = std::clamp(nCand - nPromote, tkMinReg, nCand);
+      if (tkG == 8) nRegWant &= ~1;
+      if (tkAlignReg) {
+        const int mult = (tkG == 8) ? 8 : 4;
+        int down = (nRegWant / mult) * mult;
+        int up = ((nRegWant + mult - 1) / mult) * mult;
+        if (up <= nCand && (up - nRegWant) <= (nRegWant - down)) nRegWant = up;
+        else if (down >= tkMinReg) nRegWant = down;
+      }
+      if (nRegWant < 4) nRegWant = 4;
+      if (tkG == 8 && (nRegWant & 1)) nRegWant = (nRegWant + 1 <= nCand) ? (nRegWant + 1) : (nRegWant - 1);
+      if (nRegWant < 4) return false;
+
+      std::vector<int> regTiles(candReg.begin(), candReg.begin() + nRegWant);
+      std::sort(regTiles.begin(), regTiles.end());
+      std::vector<int> irregTiles = bdryIrreg;
+      for (int k = nRegWant; k < nCand; ++k) irregTiles.push_back(candReg[k]);
+      std::sort(irregTiles.begin(), irregTiles.end());
+
+      std::vector<int> h_tileSlot(origTiles, -1);
+      for (int r = 0; r < (int)regTiles.size(); ++r) h_tileSlot[regTiles[r]] = r;
+      for (int ir = 0; ir < (int)irregTiles.size(); ++ir) h_tileSlot[irregTiles[ir]] = -1 - ir;
+
+      const int nReg = (int)regTiles.size(), nIrreg = (int)irregTiles.size();
+      const int regPerTile = (tkG == 8) ? 8 : 16;
+      const int regKm = regPerTile * nReg;
+
+      std::vector<int> h_fm0(regKm), h_fm1(regKm), h_im0(regKm, -1), h_im1(regKm, -1);
+      if (tkG == 4) {
+        for (int r = 0; r < nReg; ++r) {
+          const int j0 = regTiles[r] * 64;
+          for (int x = 0; x < 16; ++x) {
+            const int out = 2 * (x >> 2) + (x & 1) + 8 * ((x >> 1) & 1);
+            h_fm0[16 * r + out] = j0 + 4 * x;
+            h_fm1[16 * r + out] = j0 + 4 * x + 3;
+          }
+        }
+      } else {
+        for (int r = 0; r < nReg; ++r) {
+          const int j0 = regTiles[r] * 64;
+          const int chunkBase = 16 * (r >> 1);
+          for (int x = 0; x < 8; ++x) {
+            const int out = (r & 1) * 4 + (x >> 1) + 8 * (x & 1);
+            h_fm0[chunkBase + out] = j0 + 8 * x;
+            h_fm1[chunkBase + out] = j0 + 8 * x + 7;
+          }
+        }
+      }
+
+      for (int ir = 0; ir < nIrreg; ++ir) {
+        const int lo = irregTiles[ir] * 64, hi = std::min(n, lo + 64);
+        int i = lo;
+        while (i < hi) {
+          if (!isStdProt(i)) {
+            h_fm0.push_back(i); h_fm1.push_back(i);
+            h_im0.push_back(ir * 64 + (i - lo)); h_im1.push_back(ir * 64 + (i - lo));
+            ++i; continue;
+          }
+          int segEnd = i + 1;
+          const int ch = asymId[i];
+          while (segEnd < hi && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+          int p = i, pEnd = segEnd;
+          const bool isStart = (i == 0 || !isStdProt(i - 1) || asymId[i - 1] != ch);
+          const bool isEnd   = (segEnd == n || !isStdProt(segEnd) || asymId[segEnd] != ch);
+          if (isStart && p < pEnd) {
+            h_fm0.push_back(p); h_fm1.push_back(p);
+            h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+            ++p;
+          }
+          if (isEnd && p < pEnd) --pEnd;
+          while (p < pEnd) {
+            const bool keep1 = (irregG <= 1) || (coccCtx.chainPct[p] >= (1.f - keep1Frac));
+            if (keep1) {
+              h_fm0.push_back(p); h_fm1.push_back(p);
+              h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+              ++p; continue;
+            }
+            int runEnd = p + 1;
+            while (runEnd < pEnd && coccCtx.chainPct[runEnd] < (1.f - keep1Frac)) ++runEnd;
+            while (irregG >= 8 && p + 8 <= runEnd) {
+              h_fm0.push_back(p); h_fm1.push_back(p + 7);
+              h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 7 - lo));
+              p += 8;
+            }
+            while (irregG >= 4 && p + 4 <= runEnd) {
+              h_fm0.push_back(p); h_fm1.push_back(p + 3);
+              h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 3 - lo));
+              p += 4;
+            }
+            while (irregG >= 2 && p + 1 < runEnd) {
+              h_fm0.push_back(p); h_fm1.push_back(p + 1);
+              h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 1 - lo));
+              p += 2;
+            }
+            while (p < runEnd) {
+              h_fm0.push_back(p); h_fm1.push_back(p);
+              h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+              ++p;
+            }
+          }
+          while (p < segEnd) {
+            h_fm0.push_back(p); h_fm1.push_back(p);
+            h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+            ++p;
+          }
+          i = segEnd;
+        }
+      }
+
+      int kmF = (int)h_fm0.size();
+      const int tMF = 1 + (std::max(0, kmF - lastW) + 63) / 64;
+      if (tMF < 3 || tMF >= origTiles) {
+        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d tMF=%d/%d no tile saving -> skipped\n", tag, n, tMF, origTiles);
+        return false;
+      }
+      if (applyGate && ((int64_t)n * (origTiles - tMF) < (int64_t)tkCoccGateC * (origTiles + tMF))) {
+        if (tkCoccTrace) fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d tMF=%d/%d gated off (reg=%d irreg=%d)\n", tag, n, tMF, origTiles, nReg, nIrreg);
+        return false;
+      }
+
+      const int capKmF = std::min(n, (tMF - 1) * 64 + lastW);
+      int slackF = capKmF - kmF;
+      if (slackF > 0 && kmF > regKm && tkCoccPeel) {
+        std::vector<int> ordF;
+        ordF.reserve(kmF - regKm);
+        for (int g = regKm; g < kmF; ++g) if (h_fm1[g] > h_fm0[g]) ordF.push_back(g);
+        std::sort(ordF.begin(), ordF.end(), [&](int a, int b) {
+          float sa = -1e9f, sb = -1e9f;
+          for (int k = h_fm0[a]; k <= h_fm1[a]; ++k) sa = std::max(sa, coccCtx.pureScore[k]);
+          for (int k = h_fm0[b]; k <= h_fm1[b]; ++k) sb = std::max(sb, coccCtx.pureScore[k]);
+          return sa > sb;
+        });
+        std::vector<int> splitF(kmF, 0);
+        for (int g : ordF) {
+          if (slackF <= 0) break;
+          const int cnt = h_fm1[g] - h_fm0[g] + 1;
+          const int gain = std::min(slackF, cnt - 1);
+          splitF[g] = gain;
+          slackF -= gain;
+        }
+        std::vector<int> nfm0(h_fm0.begin(), h_fm0.begin() + regKm);
+        std::vector<int> nfm1(h_fm1.begin(), h_fm1.begin() + regKm);
+        std::vector<int> nim0(h_im0.begin(), h_im0.begin() + regKm);
+        std::vector<int> nim1(h_im1.begin(), h_im1.begin() + regKm);
+        for (int g = regKm; g < kmF; ++g) {
+          const int a = h_fm0[g], b = h_fm1[g], ia = h_im0[g], cnt = b - a + 1, gain = splitF[g];
+          if (gain == 0) {
+            nfm0.push_back(a); nfm1.push_back(b); nim0.push_back(ia); nim1.push_back(ia + cnt - 1);
+          } else if (gain == cnt - 1) {
+            for (int k = 0; k < cnt; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+          } else {
+            for (int k = 0; k < gain; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+            nfm0.push_back(a + gain); nfm1.push_back(b); nim0.push_back(ia + gain); nim1.push_back(ia + cnt - 1);
+          }
+        }
+        h_fm0.swap(nfm0); h_fm1.swap(nfm1); h_im0.swap(nim0); h_im1.swap(nim1);
+        kmF = (int)h_fm0.size();
+      }
+
+      if ((size_t)kmF > pl.cap) {
+        if (pl.d_m0) CK(cudaFree(pl.d_m0));
+        if (pl.d_m1) CK(cudaFree(pl.d_m1));
+        CK(cudaMalloc(&pl.d_m0, (size_t)kmF * sizeof(int)));
+        CK(cudaMalloc(&pl.d_m1, (size_t)kmF * sizeof(int)));
+        pl.cap = (size_t)kmF;
+      }
+      if ((size_t)origTiles > pl.tileCap) {
+        if (pl.d_tileSlot) CK(cudaFree(pl.d_tileSlot));
+        CK(cudaMalloc(&pl.d_tileSlot, (size_t)origTiles * sizeof(int)));
+        pl.tileCap = (size_t)origTiles;
+      }
+      if ((size_t)kmF > pl.fCap) {
+        if (pl.d_fm0) CK(cudaFree(pl.d_fm0));
+        if (pl.d_fm1) CK(cudaFree(pl.d_fm1));
+        if (pl.d_irregM0) CK(cudaFree(pl.d_irregM0));
+        if (pl.d_irregM1) CK(cudaFree(pl.d_irregM1));
+        CK(cudaMalloc(&pl.d_fm0, (size_t)kmF * sizeof(int)));
+        CK(cudaMalloc(&pl.d_fm1, (size_t)kmF * sizeof(int)));
+        CK(cudaMalloc(&pl.d_irregM0, (size_t)kmF * sizeof(int)));
+        CK(cudaMalloc(&pl.d_irregM1, (size_t)kmF * sizeof(int)));
+        pl.fCap = (size_t)kmF;
+      }
+      CK(cudaMemcpyAsync(pl.d_m0, h_fm0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_m1, h_fm1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_tileSlot, h_tileSlot.data(), (size_t)origTiles * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_fm0, h_fm0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_fm1, h_fm1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_irregM0, h_im0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(pl.d_irregM1, h_im1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      pl.n = n; pl.km = kmF; pl.kg = tkG; pl.ready = true;
+      pl.nReg = nReg; pl.nIrreg = nIrreg; pl.tM = tMF; pl.kmFused = kmF; pl.fusedReady = true;
+
+      const size_t n4 = (size_t)((n + 3) & ~3);
+      const int tMAlloc = (tkC2fSplit > 0) ? origTiles : tMF;
+      const int nIrrAlloc = (tkC2fSplit > 0) ? origTiles : nIrreg;
+      const size_t kvNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)tMAlloc * 16384u) : (n4 * (size_t)tMAlloc * 32768u);
+      const size_t strideMax = (size_t)std::max(gridBiasStride(n), tMAlloc * 64);
+      const size_t bNeed = (size_t)4 * (size_t)std::max(n, tMAlloc * 64) * strideMax * sizeof(half);
+      (void)fl90::triKeyScratch(0, kvNeed);
+      (void)fl90::triKeyScratch(1, bNeed);
+      const size_t irrNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)nIrrAlloc * 16384u) : (n4 * (size_t)nIrrAlloc * 32768u);
+      (void)fl90::v8tScratch(0, irrNeed);
+
+      if (tkCoccTrace) {
+        int nProt = 0, n1Final = 0;
+        for (int i = 0; i < n; ++i) if (coccCtx.stdProt[i]) ++nProt;
+        for (int g = regKm; g < kmF; ++g) if (h_fm0[g] == h_fm1[g] && coccCtx.stdProt[h_fm0[g]]) ++n1Final;
+        fprintf(stderr, "[TRIA_COCC:%s] mode=6 n=%d protN=%d kg=%d irregG=%d keep=%.2f n1_final=%d(%.1f%%) km=%d(%.2fx) tM=%d/%d fused=1(reg=%d,irreg=%d,ft=%d) minChCocc=%.3f weak=%d cocc_ms=%.2f ready=1\n",
+                tag, n, nProt, tkG, irregG, keep1Frac, n1Final, nProt ? 100.f * n1Final / nProt : 0.f,
+                kmF, n ? (float)kmF / n : 1.f, tMF, origTiles, nReg, nIrreg, ((regKm & 63) == 0) ? 1 : 0,
+                coccCtx.minChainCocc, coccCtx.hasWeakIface ? 1 : 0, coccCtx.coccMs);
+      }
+      return true;
+    };
+
+    if (tkCoccMode == 0) {
     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
     // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
     {
@@ -1284,6 +1941,63 @@ static int foldMain(int argc, char** argv) {
         }
       }
     }
+    } else {
+      fl90::TRI_KEY_PLAN.ready = false;
+      fl90::TRI_KEY_PLAN.fusedReady = false;
+      fl90::TRI_KEY_PASS = false;
+      fl90::TRI_KEY_CALLS = 0;
+      int tkG = fl90::triKeyGroupFor(t.n);
+      if (tkG <= 0 && lfmath::allowToma()) { const int eRaw = fl90::triKeyGroupEnvRaw(); tkG = (eRaw >= 0) ? eRaw : (t.n >= 768 ? 8 : 4); }
+      const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
+      const bool tkLenOk = t.n >= tkMinN && (!fp8TriHopper() || t.n <= fl90::flFastMax(true));
+      if (tkG > 0 && coccCtx.valid && fast && !trunkRedo && !pvRedo && !sharded(t) &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowToma() && tkLenOk) {
+        if (tkCoccMode == 6) {
+          int effG = tkG;
+          if (!fl90::triKeyExplicitEnv()) effG = std::min(effG, tkCoccCapG);
+          coccBaseG = effG;
+          if (tkC2fSplit > 0) {
+            buildCocc6Plan(tkC2fG0, tkC2fIrreg0, tkC2fIrregG0, tkCoccKeep, tkCoccGate != 0, "c2f_coarse");
+          } else {
+            buildCocc6Plan(effG, tkTileIrregFrac, tkIrregG, tkCoccKeep, tkCoccGate != 0, "pre0");
+          }
+        } else {
+          int effG = tkG;
+          if ((tkCoccMode == 3 || tkCoccMode == 5) && coccCtx.hasWeakIface && !fl90::triKeyExplicitEnv()) {
+            effG = std::min(effG, tkCoccCapG);
+          }
+          coccBaseG = effG;
+          const int n = coccCtx.n;
+          const int nCh = (int)coccCtx.chainStart.size();
+          std::vector<uint8_t> isProt1(n, 0);
+          std::vector<uint8_t> maxGPerTok(n, (uint8_t)effG);
+          for (int c = 0; c < nCh; ++c) {
+            const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c], L = b - a;
+            if (tkCoccMode == 4) {
+              const int nKeep = (int)lroundf(tkCoccKeep * (float)L);
+              if (nKeep > 0) {
+                for (int j = 0; j < L; ++j) if (((j + 1) * nKeep) / L > (j * nKeep) / L) isProt1[a + j] = 1;
+              }
+            } else {
+              std::vector<int> idx(L);
+              for (int j = 0; j < L; ++j) idx[j] = a + j;
+              std::sort(idx.begin(), idx.end(), [&](int x, int y) { return coccCtx.baseScore[x] > coccCtx.baseScore[y]; });
+              const int nKeep1 = (int)lroundf(tkCoccKeep * (float)L);
+              for (int k = 0; k < nKeep1 && k < L; ++k) isProt1[idx[k]] = 1;
+              if (tkCoccMode == 3) {
+                if (L <= 96 && coccCtx.hasWeakIface) {
+                  for (int j = a; j < b; ++j) maxGPerTok[j] = (uint8_t)std::min((int)maxGPerTok[j], 2);
+                } else {
+                  const int nKeep2 = (int)lroundf((tkCoccKeep + tkCoccKeep2) * (float)L);
+                  for (int k = nKeep1; k < nKeep2 && k < L; ++k) maxGPerTok[idx[k]] = (uint8_t)std::min((int)maxGPerTok[idx[k]], 2);
+                }
+              }
+            }
+          }
+          buildCoccPlan(coccCtx.baseScore, isProt1, maxGPerTok, effG, "pre0");
+        }
+      }
+    }
     for (int pass = 0; pass <= lastPass; ++pass) {
       {
         const auto cr = trunkCoarseRange();
@@ -1293,10 +2007,18 @@ static int foldMain(int argc, char** argv) {
                                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && t.n >= coarseMinN;
         const bool wantC = coarseEligible && pass >= cr.first && pass < hiEff;
         const auto tkr = fl90::triKeyRangeEnv();
-        const int tkLo = (tkr.first >= 0) ? tkr.first : cr.first;
-        const int tkHiRaw = (tkr.first >= 0) ? tkr.second : cr.second;
+        const int tkLo = (tkr.first >= 0) ? tkr.first : (tkCoccMode > 0 && cr.second <= cr.first ? 0 : cr.first);
+        const int tkHiRaw = (tkr.first >= 0) ? tkr.second : (tkCoccMode > 0 && cr.second <= cr.first ? 8 : cr.second);
         const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
+        if (tkC2fSplit > 0 && !c2fSwitched && pass >= tkC2fSplit && pass < tkHiEff && fl90::TRI_KEY_PLAN.ready) {
+          c2fSwitched = true;
+          if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
+          if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          const bool okFine = buildCocc6Plan(tkC2fG1, tkC2fIrreg1, tkC2fIrregG1, tkCoccKeep, false, "c2f_fine");
+          if (!okFine) { fl90::TRI_KEY_PLAN.ready = false; fl90::TRI_KEY_PLAN.fusedReady = false; }
+          recycledEagerly = false;
+        }
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
         const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
@@ -1386,6 +2108,66 @@ static int foldMain(int argc, char** argv) {
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
         if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
         if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
+        if (tkCoccMode == 5 && coccCtx.valid && fast && !trunkRedo && !pvRedo && !sharded(t) && M.has("batch.contactClasses")) {
+          auto p0T = clock();
+          std::vector<float> pMat = contactProbabilities(t);
+          const int n = coccCtx.n;
+          const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+          if ((int)pMat.size() == n * n && asymId) {
+            std::vector<float> pCross(n, 0.f);
+            for (int i = 0; i < n; ++i) {
+              if (!coccCtx.stdProt[i]) continue;
+              const int ci = coccCtx.chainIdOf[i];
+              float top1 = 0.f, top2 = 0.f, top3 = 0.f;
+              const float* row = pMat.data() + (size_t)i * n;
+              for (int j = 0; j < n; ++j) {
+                if (asymId[j] == asymId[i]) continue;
+                const int cj = coccCtx.chainIdOf[j];
+                const float w = (ci >= 0 && cj >= 0) ? std::max(0.25f, 1.f - coccCtx.chainCocc[ci][cj]) : 1.0f;
+                const float v = row[j] * w;
+                if (v > top1) { top3 = top2; top2 = top1; top1 = v; }
+                else if (v > top2) { top3 = top2; top2 = v; }
+                else if (v > top3) { top3 = v; }
+              }
+              pCross[i] = 0.5f * top1 + 0.3f * top2 + 0.2f * top3;
+            }
+            std::vector<float> dynScore(n, 0.f);
+            std::vector<uint8_t> isProt1(n, 0);
+            std::vector<uint8_t> maxGPerTok(n, (uint8_t)coccBaseG);
+            const int nCh = (int)coccCtx.chainStart.size();
+            for (int c = 0; c < nCh; ++c) {
+              const int a = coccCtx.chainStart[c], b = coccCtx.chainEnd[c], L = b - a;
+              double mp = 0.0, ms0 = 0.0;
+              for (int i = a; i < b; ++i) { mp += pCross[i]; ms0 += coccCtx.baseScore[i]; }
+              mp /= std::max(1, L); ms0 /= std::max(1, L);
+              double vp = 0.0, vs0 = 0.0;
+              for (int i = a; i < b; ++i) {
+                const double dp = pCross[i] - mp, ds = coccCtx.baseScore[i] - ms0;
+                vp += dp * dp; vs0 += ds * ds;
+              }
+              const double ip = 1.0 / (sqrt(vp / std::max(1, L)) + 1e-6);
+              const double is0 = 1.0 / (sqrt(vs0 / std::max(1, L)) + 1e-6);
+              for (int i = a; i < b; ++i) {
+                dynScore[i] = tkCoccPairW * (float)((pCross[i] - mp) * ip) + (float)((coccCtx.baseScore[i] - ms0) * is0);
+              }
+              std::vector<int> idx(L);
+              for (int j = 0; j < L; ++j) idx[j] = a + j;
+              std::sort(idx.begin(), idx.end(), [&](int x, int y) { return dynScore[x] > dynScore[y]; });
+              const int nKeep1 = (int)lroundf(tkCoccKeep * (float)L);
+              for (int k = 0; k < nKeep1 && k < L; ++k) isProt1[idx[k]] = 1;
+              for (int i = a; i < b; ++i) {
+                if (pCross[i] >= tkCoccPThr) {
+                  isProt1[i] = 1;
+                  if (i > a) isProt1[i - 1] = 1;
+                  if (i + 1 < b) isProt1[i + 1] = 1;
+                }
+              }
+            }
+            coccCtx.coccMs = ms(p0T, clock());
+            buildCoccPlan(dynScore, isProt1, maxGPerTok, coccBaseG, "post0");
+            recycledEagerly = false;
+          }
+        }
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more

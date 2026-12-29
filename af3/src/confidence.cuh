@@ -1128,9 +1128,33 @@ inline int confTomaPlan(int n) {
     if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) return false;
     return !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
   };
+  static const int confNaG = getenv("AF3_CONF_TOMA_NA_G") ? atoi(getenv("AF3_CONF_TOMA_NA_G")) : -1;
+  static const int confCocc = getenv("AF3_CONF_TOMA_COCC") ? atoi(getenv("AF3_CONF_TOMA_COCC")) : 0;
+  static const float confCoccKeep = getenv("AF3_CONF_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_CONF_TOMA_COCC_KEEP")), 0.f, 0.90f) : 0.30f;
+  bool hasNaHere = false;
+  if (isDna || isRna) {
+    for (int i = 0; i < n; ++i) if ((isDna && isDna[i]) || (isRna && isRna[i])) { hasNaHere = true; break; }
+  }
+  int gEff = g;
+  if (hasNaHere && confNaG >= 0) {
+    if (confNaG <= 1) return n;
+    gEff = std::min(gEff, confNaG);
+  }
+  const bool useConfCocc = (confCocc > 0 && fl90::COCC_FOLD.valid && fl90::COCC_FOLD.n == n);
+  auto canMergeConf = [&](int i) -> bool {
+    if (!stdProt(i)) return false;
+    if (!useConfCocc) return true;
+    // Preserve chain termini 1:1 and top-K high-C^occ tokens 1:1
+    if (i == 0 || !stdProt(i - 1) || asymId[i - 1] != asymId[i]) return false;
+    if (i + 1 >= n || !stdProt(i + 1) || asymId[i + 1] != asymId[i]) return false;
+    if (fl90::COCC_FOLD.chainPct[i] >= (1.f - confCoccKeep)) return false;
+    return true;
+  };
   for (int i = 0; i < n;) {
     int len = 1;
-    if (stdProt(i)) while (len < g && i + len < n && stdProt(i + len) && asymId[i + len] == asymId[i]) ++len;
+    if (canMergeConf(i)) {
+      while (len < gEff && i + len < n && canMergeConf(i + len) && asymId[i + len] == asymId[i]) ++len;
+    }
     for (int d = 0; d < len; ++d) p.t2m[i + d] = (int)p.gs.size();
     p.gs.push_back(i); p.gl.push_back(len); i += len;
   }
