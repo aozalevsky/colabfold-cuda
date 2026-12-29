@@ -19,7 +19,8 @@
 #   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
-# No environment variable is read: every setting is one of these flags.
+# No environment variable is read except CFW_KERNELS=1 (keyed into .arch so dev/fastbuild kernel-mode outputs never mask exact builds).
+# Native single-card sm_90a / sm_100a builds emit SASS only (skipping the duplicate compute_90 / compute_100 PTX pass; pass --archs=... for portable PTX).
 #
 # Fast AF3 Hopper iteration (do not use stubbed dev/opus/fastbuild.sh for timed totals): check existing runtime
 # switches first; for code edits use dev/opus/build/README.md (check-launchers.py, warp-quick.py --relink
@@ -165,7 +166,8 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  cfw_mode=""; [ "${CFW_KERNELS:-0}" = 1 ] && cfw_mode="cfw_kernels=1"
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $cfw_mode $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
