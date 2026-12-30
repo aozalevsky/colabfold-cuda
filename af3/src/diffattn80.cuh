@@ -2461,6 +2461,68 @@ inline bool runFull(const half* qkvg, const half* bias, int stride, half* out, i
   return launchFull<MT, 48, KV2B1>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
 }
 
+// ---- DIAGNOSTIC ONLY (not for merging): device-side probes around the token attention, kept inside the steps' graphs ----
+// LF_DBG_ATTN=1: every call counts itself, the inputs (qkvg, bias) and the output are scanned for non-finite values and
+// for their largest finite magnitude; dbgReport() prints the first call with a non-finite input or output.
+constexpr int DBG_CALLS = 4096;
+inline LF_TLS int* DBG_REC = nullptr;   // [0] calls, [1..3] first call with non-finite qkvg / bias / out, [4..6] an element of it (+1)
+inline LF_TLS int* DBG_MAX = nullptr;   // per call: float bits of max |qkvg|, max |bias|, max |out|, and the query tiles (MT)
+inline LF_TLS int DBG_N = 0, DBG_HEADS = 0, DBG_ROWS = 0, DBG_STRIDE = 0;
+__global__ void dbgTickK(int* rec, int* mx, int mt) { rec[0]++; if (rec[0] <= DBG_CALLS) mx[(rec[0] - 1) * 4 + 3] = mt; }
+__global__ void dbgScanK(const half* p, size_t count, int rowLen, int live, int* rec, int* mx, int slot) {
+  const size_t step = (size_t)gridDim.x * blockDim.x;
+  int m = 0; size_t bad = 0; bool isBad = false;
+  for (size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x; j < count; j += step) {
+    if ((int)(j % (size_t)rowLen) >= live) continue;
+    const float v = fabsf(__half2float(p[j]));
+    if (!(v <= 65504.f)) { if (!isBad) { isBad = true; bad = j; } }
+    else { const int b = __float_as_int(v); if (b > m) m = b; }
+  }
+  const int call = rec[0];
+  if (call >= 1 && call <= DBG_CALLS && m) atomicMax(&mx[(call - 1) * 4 + (slot - 1)], m);
+  if (isBad && atomicCAS(&rec[slot], 0, call) == 0) rec[3 + slot] = (int)(bad < 0x7ffffffeu ? bad + 1 : 0x7fffffffu);
+}
+inline void dbgBefore(const half* qkvg, const half* bias, int stride, int n, int heads, size_t rows, int mt) {
+  if (!DBG_REC) {
+    static LF_TLS const char* on = getenv("LF_DBG_ATTN");
+    if (!on || capturingNow()) return;
+    CK(cudaMalloc(&DBG_REC, 8 * sizeof(int))); CK(cudaMalloc(&DBG_MAX, (size_t)DBG_CALLS * 4 * sizeof(int)));
+    CK(cudaMemset(DBG_REC, 0, 8 * sizeof(int))); CK(cudaMemset(DBG_MAX, 0, (size_t)DBG_CALLS * 4 * sizeof(int)));
+  }
+  DBG_N = n; DBG_HEADS = heads; DBG_ROWS = (int)rows; DBG_STRIDE = stride;
+  dbgTickK<<<1, 1, 0, STREAM>>>(DBG_REC, DBG_MAX, mt);
+  dbgScanK<<<512, 256, 0, STREAM>>>(qkvg, rows * (size_t)n * 4 * heads * 48, 1, 1, DBG_REC, DBG_MAX, 1);
+  dbgScanK<<<512, 256, 0, STREAM>>>(bias, (size_t)heads * n * stride, stride, n, DBG_REC, DBG_MAX, 2);
+}
+inline void dbgAfter(bool ran, const half* out, int n, int heads, size_t rows) {
+  if (!DBG_REC || !ran) return;
+  dbgScanK<<<512, 256, 0, STREAM>>>(out, rows * (size_t)n * heads * 48, 1, 1, DBG_REC, DBG_MAX, 3);
+}
+inline void dbgReport() {
+  if (!DBG_REC) return;
+  CK(cudaStreamSynchronize(STREAM));
+  int rec[8]; std::vector<int> mx((size_t)DBG_CALLS * 4);
+  CK(cudaMemcpy(rec, DBG_REC, sizeof rec, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(mx.data(), DBG_MAX, mx.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  const int n = DBG_N, heads = DBG_HEADS, Wd = heads * 48, W4 = 4 * Wd;
+  auto fl = [](int b) { float v; memcpy(&v, &b, 4); return v; };
+  fprintf(stderr, "dbg attn: %d calls, n %d, heads %d, rows %d, bias stride %d\n", rec[0], n, heads, DBG_ROWS, DBG_STRIDE);
+  if (rec[1]) { const long e = rec[4] - 1; fprintf(stderr, "dbg attn: first non-finite qkvg at call %d: sample %ld token %ld part %ld (0 q, 1 k, 2 v, 3 gate) head %ld dim %ld\n", rec[1], e / ((long)n * W4), (e / W4) % n, (e % W4) / Wd, (e % Wd) / 48, e % 48); }
+  else fprintf(stderr, "dbg attn: qkvg finite in every call\n");
+  if (rec[2]) { const long e = rec[5] - 1; fprintf(stderr, "dbg attn: first non-finite bias at call %d: head %ld query %ld key %ld\n", rec[2], e / ((long)n * DBG_STRIDE), (e / DBG_STRIDE) % n, e % DBG_STRIDE); }
+  else fprintf(stderr, "dbg attn: bias finite in every call\n");
+  if (rec[3]) { const long e = rec[6] - 1; fprintf(stderr, "dbg attn: first non-finite out at call %d: sample %ld token %ld head %ld dim %ld\n", rec[3], e / ((long)n * Wd), (e / Wd) % n, (e % Wd) / 48, e % 48); }
+  else fprintf(stderr, "dbg attn: out finite in every call\n");
+  int first = 0; for (int s = 1; s <= 3; ++s) if (rec[s] && (!first || rec[s] < first)) first = rec[s];
+  float top[3] = {0, 0, 0}; int topAt[3] = {0, 0, 0};
+  const int calls = rec[0] < DBG_CALLS ? rec[0] : DBG_CALLS, upto = first ? first - 1 : calls;
+  for (int c = 0; c < upto; ++c) for (int s = 0; s < 3; ++s) { const float v = fl(mx[(size_t)c * 4 + s]); if (v > top[s]) { top[s] = v; topAt[s] = c + 1; } }
+  fprintf(stderr, "dbg attn: largest finite magnitude over calls 1 to %d: qkvg %g (call %d), bias %g (call %d), out %g (call %d)\n", upto, top[0], topAt[0], top[1], topAt[1], top[2], topAt[2]);
+  const int lo = first ? (first > 50 ? first - 50 : 1) : (calls > 6 ? calls - 5 : 1), hi = first ? (first + 2 < calls ? first + 2 : calls) : calls;
+  for (int c = lo; c <= hi; ++c)
+    fprintf(stderr, "dbg attn: call %d tiles %d  max finite |qkvg| %g  |bias| %g  |out| %g\n", c, mx[(size_t)(c - 1) * 4 + 3], fl(mx[(size_t)(c - 1) * 4]), fl(mx[(size_t)(c - 1) * 4 + 1]), fl(mx[(size_t)(c - 1) * 4 + 2]));
+}
+
 inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, const float* qBias) {
   const int cc = ccOf();
@@ -2603,7 +2665,9 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   }
 #endif
 
-  const bool useMt1 = (n <= 384) || (blks128 < 2 * sms);
+  // DIAGNOSTIC ONLY (not for merging): LF_DBG_MT=1 forces the one-tile kernel, LF_DBG_MT=2 the two-tile one
+  static LF_TLS const char* dbgMt = getenv("LF_DBG_MT");
+  const bool useMt1 = dbgMt ? (*dbgMt == '1') : ((n <= 384) || (blks128 < 2 * sms));
 
 #if LF_DIFF_BSTORE80
   if (CUR_BIAS8 && CUR_BIAS8_SC && cc >= 80 && cc < 89 && lfmath::allowApprox() && n >= LF_DIFF_BSTORE80_MIN_N &&
@@ -2624,14 +2688,15 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   }
 #endif
 
-  if (useMt1) return runFull<1>(qkvg, bias, stride, out, n, heads, nq64, rows, scale, qBias);
+  dbgBefore(qkvg, bias, stride, n, heads, rows, useMt1 ? 1 : 2);
+  if (useMt1) { const bool r = runFull<1>(qkvg, bias, stride, out, n, heads, nq64, rows, scale, qBias); dbgAfter(r, out, n, heads, rows); return r; }
 
   if ((size_t)nq128 * (size_t)heads > 65535u) return false;
   const bool fits3Full2S = (3u * (smem48(2, false) + 1024u) <= smSmem);
   if (fits3Full2S) return runFull<2>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
 
   // 100 KB SMEM GPUs (sm_86, sm_89): KV[2]+B[1] BK=48 (30.0 KB, 2 BAR/tile) seats 3 CTAs/SM (12 warps/SM).
-  return runFull<2, true>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
+  { const bool r = runFull<2, true>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias); dbgAfter(r, out, n, heads, rows); return r; }
 }
 
 }  // namespace diffattn80

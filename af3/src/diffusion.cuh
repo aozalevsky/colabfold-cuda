@@ -8649,6 +8649,50 @@ __global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int de
   const size_t at = (size_t)token * dense * 3 + t % ((size_t)dense * 3);
   x[at] = pa.p[r][at];
 }
+// ---- DIAGNOSTIC ONLY (not for merging): the seam probes' step counter and report (state and kernels: atom.cuh) ----
+namespace dbgseam {
+inline void tick() {
+  if (!REC) {
+    static LF_TLS const char* on = getenv("LF_DBG_SEAM");
+    if (!on || capturingNow()) return;
+    CK(cudaMalloc(&REC, (1 + 3 * SITES) * sizeof(int))); CK(cudaMalloc(&MX, (size_t)STEPS * SITES * sizeof(int)));
+    CK(cudaMemset(REC, 0, (1 + 3 * SITES) * sizeof(int))); CK(cudaMemset(MX, 0, (size_t)STEPS * SITES * sizeof(int)));
+  }
+  tickK<<<1, 1, 0, STREAM>>>(REC);
+}
+inline void report() {
+  if (!REC) return;
+  CK(cudaStreamSynchronize(STREAM));
+  int rec[1 + 3 * SITES]; std::vector<int> mx((size_t)STEPS * SITES);
+  CK(cudaMemcpy(rec, REC, sizeof rec, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(mx.data(), MX, mx.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  static const char* const name[SITES] = { "noisy positions", "scaled positions", "encoder token act", "transformer out", "decoder update", "denoised positions",
+                                           "encoder atom act f32", "encoder atom act f16", "encoder projection f16", "chiral gradients", "encoder start act f32" };
+  auto fl = [](int b) { float v; memcpy(&v, &b, 4); return v; };
+  fprintf(stderr, "dbg seam: %d steps\n", rec[0]);
+  int first = 0;
+  for (int s = 0; s < SITES; ++s) {
+    if (!rec[1 + s]) { fprintf(stderr, "dbg seam: %s finite in every step\n", name[s]); continue; }
+    if (!first || rec[1 + s] < first) first = rec[1 + s];
+    const size_t e = (size_t)rec[1 + SITES + s] - 1, in = PER[s] ? e % PER[s] : e;
+    fprintf(stderr, "dbg seam: %s first non-finite at step %d: %d values, one in sample %zu, %s %zu, component %zu", name[s], rec[1 + s],
+            rec[1 + 2 * SITES + s], PER[s] ? e / PER[s] : 0, UNIT[s] == 3 ? "atom slot" : s >= 6 ? "query row" : "token", in / UNIT[s], in % UNIT[s]);
+    if (UNIT[s] == 3) fprintf(stderr, " (token %zu)", in / 3 / DENSE);
+    fprintf(stderr, "\n");
+  }
+  const int steps = rec[0] < STEPS ? rec[0] : STEPS, lo = first ? (first > 6 ? first - 6 : 1) : (steps > 3 ? steps - 2 : 1), hi = first ? (first + 1 < steps ? first + 1 : steps) : steps;
+  for (int st = lo; st <= hi; ++st) {
+    fprintf(stderr, "dbg seam: step %d largest finite magnitude:", st);
+    for (int s = 0; s < SITES; ++s) fprintf(stderr, " %s %g;", name[s], fl(mx[(size_t)(st - 1) * SITES + s]));
+    fprintf(stderr, "\n");
+  }
+  float top[SITES] = {}; int at[SITES] = {};
+  for (int st = 0; st < (first ? first - 1 : steps); ++st) for (int s = 0; s < SITES; ++s) { const float v = fl(mx[(size_t)st * SITES + s]); if (v > top[s]) { top[s] = v; at[s] = st + 1; } }
+  fprintf(stderr, "dbg seam: largest finite magnitude over steps 1 to %d:", first ? first - 1 : steps);
+  for (int s = 0; s < SITES; ++s) fprintf(stderr, " %s %g (step %d);", name[s], top[s], at[s]);
+  fprintf(stderr, "\n");
+}
+}  // namespace dbgseam
 inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel) {
   int n = f.n, dense = (int)M.meta("batch.dense");
   size_t atoms = (size_t)n * dense, total = atoms * NS;
@@ -8661,10 +8705,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("conditioning.pair", cond.pair, (size_t)n * n * (int)M.meta("diffusion.conditioning.pairChannels"));
   const float* atomMask = Fdev("batch.predDenseAtomMask");
   float* scaled = DN_SCALED_GIVEN;
+  dbgseam::DENSE = dense; dbgseam::tick(); dbgseam::scan(0, positionsNoisy, total * 3, 3, atomMask, atoms);
   if (!scaled) {
     scaled = scratch<float>("dn.scaled", total * 3);
     scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms, noiseParams);
   }
+  dbgseam::scan(1, scaled, total * 3, 3, atomMask, atoms);
   // (the tokens split: the atom blocks on this rank's subsets and their halo - the encoder's wide enough that the
   // decoder's halo is right after it, the decoder's that this rank's own subsets are)
   const bool tok = splitTokens();
@@ -8723,6 +8769,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
   float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
+  dbgseam::scan(2, f.enc.tokenAct, rp, perToken);
   if (needTap) {
     dtap("encoder.tokenAct", f.enc.tokenAct, rp);
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
@@ -8732,6 +8779,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
                                           f.preAsked, &f.dtSplitKeep);
   DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false;
+  dbgseam::scan(3, act, rows * perToken, perToken);
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
@@ -8758,11 +8806,13 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     gatherAtomRowsK<<<blocks(atoms * 3), 256, 0, STREAM>>>(pa, upd, n, dense);
     mg::fence();
   }
+  dbgseam::scan(4, upd, total * 3, 3, atomMask, atoms);
   stage("d.decoder");
   if (DEC_RAW_UPD) return upd;
   dtap("decoder.update", upd, total * 3);
   float* out = scratch<float>("dn.out", total * 3);
   denoiseOutK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, upd, atomMask, out, total, atoms, noiseParams);
+  dbgseam::scan(5, out, total * 3, 3, atomMask, atoms);
   return out;
 }
 __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restrict__ srcNoise,

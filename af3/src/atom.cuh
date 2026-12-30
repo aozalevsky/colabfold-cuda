@@ -3196,6 +3196,43 @@ inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, boo
   return true;
 #endif
 }
+// ---- DIAGNOSTIC ONLY (not for merging): device-side probes on the denoiser step's seams, kept inside the steps' graphs ----
+// LF_DBG_SEAM=1 (see dbgseam::tick and report in diffusion.cuh). Sites: 0 noisy positions, 1 scaled positions, 2 encoder token
+// act, 3 transformer out, 4 decoder update, 5 denoised positions, 6 encoder atom act (f32, after the blocks), 7 the same in
+// 16 bits, 8 its 16-bit projection for the aggregation.
+namespace dbgseam {
+constexpr int STEPS = 1024, SITES = 11;
+inline LF_TLS int* REC = nullptr;   // [0] steps, [1 + s] first step with a non-finite value at site s, [1 + SITES + s] an element of it (+1), [1 + 2 SITES + s] how many at that step
+inline LF_TLS int* MX = nullptr;    // [step][site] float bits of the largest finite magnitude
+inline LF_TLS size_t PER[SITES] = {}; inline LF_TLS int UNIT[SITES] = {}; inline LF_TLS int DENSE = 1;
+__global__ void tickK(int* rec) { rec[0]++; }
+__device__ __forceinline__ float asF(float v) { return v; }
+__device__ __forceinline__ float asF(half v) { return __half2float(v); }
+template <class T>
+__global__ void scanK(const T* p, size_t count, const float* mask, size_t atoms, int* rec, int* mx, int site) {
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  int m = 0, nbad = 0; size_t bad = 0;
+  for (size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x; j < count; j += stride) {
+    if (mask && mask[(j / 3) % atoms] == 0.f) continue;
+    const float v = fabsf(asF(p[j]));
+    if (!(v <= 3.0e38f)) { if (!nbad) bad = j; ++nbad; }
+    else { const int b = __float_as_int(v); if (b > m) m = b; }
+  }
+  const int st = rec[0];
+  if (st >= 1 && st <= STEPS && m) atomicMax(&mx[(st - 1) * SITES + site], m);
+  if (nbad) {
+    const int prev = atomicCAS(&rec[1 + site], 0, st);
+    if (prev == 0) rec[1 + SITES + site] = (int)(bad < 0x7ffffffeu ? bad + 1 : 0x7fffffffu);
+    if (prev == 0 || prev == st) atomicAdd(&rec[1 + 2 * SITES + site], nbad);
+  }
+}
+template <class T>
+inline void scan(int site, const T* p, size_t count, int unit, const float* mask = nullptr, size_t atoms = 1) {
+  if (!REC) return;
+  PER[site] = count / (size_t)NS; UNIT[site] = unit;
+  scanK<T><<<256, 256, 0, STREAM>>>(p, count, mask, atoms, REC, MX, site);
+}
+}  // namespace dbgseam
 inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr) {
   AtomShape sh = atomShape();
   int C = o.C;
@@ -3243,6 +3280,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       if (ch.activeCount)
         chiralGradK<<<blocks(ch.activeCount * NS * 4, 128), 128, 0, STREAM>>>(atomPositions, ch.centers, ch.angles, ch.offsets, ch.entries,
                                                                               ch.active, ch.activeCount, grads, atoms, NS);
+      if (E == "diffusion.encoder") dbgseam::scan(9, grads, atoms * NS * 3, 3);      // DIAGNOSTIC ONLY
     }
     // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
     const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
@@ -3294,6 +3332,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
           s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
     };
     if (ATOM_HALF) launchStart(half{}); else launchStart(0.f);
+    if (E == "diffusion.encoder") dbgseam::scan(10, act, qRows * C, C);      // DIAGNOSTIC ONLY
   } else {
     for (int k = 0; k < NS; ++k)
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
@@ -3330,10 +3369,14 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     prevFolded = folded;
   }
   o.skip = act;
+  const bool dbgHere = E == "diffusion.encoder";      // DIAGNOSTIC ONLY
+  if (dbgHere) dbgseam::scan(6, act, qRows * C, C);
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
+    if (dbgHere) dbgseam::scan(7, act16, qRows * C, C);
     linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    if (dbgHere) dbgseam::scan(8, projected, qRows * o.perToken, o.perToken);
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
     static const bool stepFuse = true;
