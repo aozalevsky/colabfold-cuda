@@ -865,8 +865,12 @@ inline double tomaSigma2() {
 inline double effectiveTomaSigma2() {
   double v = tomaSigma2();
   if (v <= 0.0) return 0.0;
-  static const double naSig2 = getenv("AF3_TOMA_NA_SIGMA2") ? atof(getenv("AF3_TOMA_NA_SIGMA2"))
-                             : (getenv("AF3_TOMA_NA_SIGMA") ? atof(getenv("AF3_TOMA_NA_SIGMA")) : 0.0);
+  static const double naSig2 = []() -> double {
+    const char* s2 = getenv("AF3_TOMA_NA_SIGMA2");
+    if (s2 && *s2) return atof(s2);
+    const char* s1 = getenv("AF3_TOMA_NA_SIGMA");
+    return (s1 && *s1) ? atof(s1) : 0.0;
+  }();
   if (naSig2 > 0.0 && batchHasNucleicAcid()) v = std::max(v, naSig2);
   return v;
 }

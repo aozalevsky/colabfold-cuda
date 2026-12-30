@@ -1,3 +1,4 @@
+#pragma once
 // Production ToMA 2.0 cross-chain bias anchor scoring kernel (STACK:0 LDL=0 STL=0 QGMMA=0).
 // Computes per-token max cross-chain pair attention bias across all diffusion transformer blocks and heads.
 #include <cuda_runtime.h>

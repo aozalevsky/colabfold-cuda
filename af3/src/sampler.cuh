@@ -1442,22 +1442,22 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           warmedQkWin = warmKey;
         }
       }
-      // Eagerly warm every active merged (tier, phase) shape not already run on step 1 once per (scratch gen, n, ns, nm, atoma)
+      // Eagerly warm every active merged (tier, phase) shape not already run on step 1 once per (scratch gen, n, ns, tier, ph, nm, atoma)
       // outside CUDA graph capture so all weight packs, scratch buffers, and kernel attributes exist before capture.
       if (tomaReady || toma2Ready) {
-        static LF_TLS std::set<std::tuple<uint64_t, int, int, int, bool>> warmedTomaShapes;
+        static LF_TLS std::set<std::tuple<uint64_t, int, int, int, int, int, bool>> warmedTomaShapes;
         static const bool hookWarmedTomaShapes = (FORGET_HOOKS.push_back([] { warmedTomaShapes.clear(); }), true);
         (void)hookWarmedTomaShapes;
         const int s1Tier = isToma(1);
         const int s1Ph = (s1Tier > 0) ? tomaPhaseForStep(1, isTierStagger(s1Tier)) : 0;
         if (s1Tier > 0) {
-          warmedTomaShapes.insert(std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, tomaNmFor(s1Tier, s1Ph), isAtomToma(1)));
+          warmedTomaShapes.insert(std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, s1Tier, s1Ph, tomaNmFor(s1Tier, s1Ph), isAtomToma(1)));
         }
         auto warmTomaShape = [&](int tier, int ph, int sampleStep) {
           if (sampleStep < 2 || sampleStep > steps) return;
           const int nmW = tomaNmFor(tier, ph);
           const bool warmAtoma = isAtomToma(sampleStep);
-          const auto tKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, nmW, warmAtoma);
+          const auto tKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, tier, ph, nmW, warmAtoma);
           if (!warmedTomaShapes.insert(tKey).second) return;
           const DtLnPlan svPlan = DT_LN_PLAN, svUsed = DT_LN_USED;
           const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE, svFine8A = lfmath::DIFF_FINE_8A;

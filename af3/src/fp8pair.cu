@@ -838,3 +838,4 @@ extern "C" bool spSoftWgmmaSelect(
   return true;
 }
 // === END SP_SOFT_WGMMA_C354 ===
+#include "toma2_anchor.cuh"
