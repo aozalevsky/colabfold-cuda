@@ -1070,38 +1070,84 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // ToMA (2:1 high-noise within-step diffusion token merge): steps with levels[step-1] >= tomaSigma (default 256 A -> steps 1..36).
   // Latch tomaEnabled() once at sample() entry so all prepare/capture/dispatch paths share one fold-consistent decision.
   const bool tomaWant = dfOpt && tomaEnabled();
+  enum class TomaTierState { Off, Empty, NonMono, Fail, SkipT1Fail, Ok };
+  auto tierStateStr = [](TomaTierState s) -> const char* {
+    switch (s) {
+      case TomaTierState::Off: return "off";
+      case TomaTierState::Empty: return "empty";
+      case TomaTierState::NonMono: return "nonmono";
+      case TomaTierState::Fail: return "fail";
+      case TomaTierState::SkipT1Fail: return "skip_t1_fail";
+      case TomaTierState::Ok: return "ok";
+    }
+    return "off";
+  };
+  TomaTierState t1State = TomaTierState::Off, t2State = TomaTierState::Off;
   int tomaCut = 1, tomaCut2 = 1;
+  int rawTomaCut = 1, rawTomaCut2 = 1;
   bool monoToma = true;
   if (tomaWant) {
     const double tSig = effectiveTomaSigma();
-    tomaCut = steps + 1;
+    rawTomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
-      if (levels[step - 1] < tSig) { tomaCut = step; break; }
+      if (levels[step - 1] < tSig) { rawTomaCut = step; break; }
     }
-    for (int step = tomaCut; step <= steps; ++step) {
+    for (int step = rawTomaCut; step <= steps; ++step) {
       if (levels[step - 1] >= tSig) { monoToma = false; break; }
     }
-    const int tomaStepsWant = tomaCut - 1;
-    if (!monoToma || tomaStepsWant <= 0 || !prepareToma(*dfOpt, tomaStepsWant, tomaWant)) {
+    const int tomaStepsWant = rawTomaCut - 1;
+    if (!monoToma) {
+      t1State = TomaTierState::NonMono;
       tomaCut = 1;
       dfOpt->toma = TomaPlan{};
+    } else if (tomaStepsWant <= 0) {
+      t1State = TomaTierState::Empty;
+      tomaCut = 1;
+      dfOpt->toma = TomaPlan{};
+    } else if (!prepareToma(*dfOpt, tomaStepsWant, tomaWant)) {
+      t1State = TomaTierState::Fail;
+      tomaCut = 1;
+      dfOpt->toma = TomaPlan{};
+    } else {
+      t1State = TomaTierState::Ok;
+      tomaCut = rawTomaCut;
     }
     dfOpt->toma2 = TomaPlan{};
     const double tSig2 = effectiveTomaSigma2();
-    if (monoToma && tSig2 > 0.0 && tSig2 < tSig) {
-      bool mono2 = true;
-      tomaCut2 = steps + 1;
-      for (int step = 1; step <= steps; ++step) {
-        if (levels[step - 1] < tSig2) { tomaCut2 = step; break; }
-      }
-      for (int step = tomaCut2; step <= steps; ++step) {
-        if (levels[step - 1] >= tSig2) { mono2 = false; break; }
-      }
-      const int baseCut = (dfOpt->toma.ready && tomaCut > 1) ? tomaCut : 1;
-      const int t2StepsWant = tomaCut2 - baseCut;
-      if (!mono2 || t2StepsWant <= 0 || !prepareToma2(*dfOpt, t2StepsWant, tomaWant)) {
+    if (tSig2 > 0.0 && tSig2 < tSig) {
+      if (t1State == TomaTierState::NonMono || t1State == TomaTierState::Fail) {
+        // Fail-closed: if Tier 1 was requested and failed preparation (or schedule was non-monotonic),
+        // do not silently expand Tier 2 into Tier 1's sigma band (preserves contiguous precomputeNow layout).
+        t2State = TomaTierState::SkipT1Fail;
         tomaCut2 = 1;
         dfOpt->toma2 = TomaPlan{};
+      } else {
+        bool mono2 = true;
+        rawTomaCut2 = steps + 1;
+        for (int step = 1; step <= steps; ++step) {
+          if (levels[step - 1] < tSig2) { rawTomaCut2 = step; break; }
+        }
+        for (int step = rawTomaCut2; step <= steps; ++step) {
+          if (levels[step - 1] >= tSig2) { mono2 = false; break; }
+        }
+        const int baseCut = (t1State == TomaTierState::Ok && dfOpt->toma.ready && tomaCut > 1) ? tomaCut : 1;
+        const int t2StepsWant = rawTomaCut2 - baseCut;
+        if (!mono2) {
+          t2State = TomaTierState::NonMono;
+          tomaCut2 = 1;
+          dfOpt->toma2 = TomaPlan{};
+        } else if (t2StepsWant <= 0) {
+          t2State = TomaTierState::Empty;
+          tomaCut2 = 1;
+          dfOpt->toma2 = TomaPlan{};
+        } else if (!prepareToma2(*dfOpt, t2StepsWant, tomaWant)) {
+          t2State = TomaTierState::Fail;
+          tomaCut2 = 1;
+          dfOpt->toma2 = TomaPlan{};
+        } else {
+          t2State = TomaTierState::Ok;
+          tomaCut2 = rawTomaCut2;
+        }
       }
     }
   } else if (dfOpt) {
@@ -1123,6 +1169,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   };
   // Independent Atom-ToMA step cut on levels[step-1] >= atom_toma::sigma() (does NOT assume ToMA is active or shares sigma).
   int atomTomaCut = 1;
+  int rawAtomTomaCut = 1;
   bool monoAtomToma = true;
   if (dfOpt && dfOpt->atoma.ready) {
     const double aSig = effectiveAtomTomaSigma();
@@ -1134,6 +1181,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (levels[step - 1] >= aSig) { monoAtomToma = false; break; }
     }
     if (!monoAtomToma || atomTomaCut <= 1) atomTomaCut = 1;
+    rawAtomTomaCut = atomTomaCut;
   }
   const bool atomTomaReady = dfOpt && dfOpt->atoma.ready && atomTomaCut > 1;
   auto isAtomToma = [&](int step) -> bool { return atomTomaReady && step < atomTomaCut; };
@@ -1164,13 +1212,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     auto atA = [&](int st) { return (st >= 1 && st <= steps) ? ((hM[st - 1] >> 3) & 1) : -1; };
     auto atN = [&](int st) { return (st >= 1 && st <= steps) ? hNm[st - 1] : -1; };
     fprintf(stderr,
-            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d nm2=%d tomaCut=%d tomaCut2=%d atomCut=%d merged=%d/%d (t1=%d t2=%d) atomCoarse=%d/%d late=%d/%d "
+            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d nm2=%d tomaCut=%d(raw=%d,%s) tomaCut2=%d(raw=%d,%s) atomCut=%d(raw=%d) merged=%d/%d (t1=%d t2=%d) atomCoarse=%d/%d late=%d/%d "
             "s1=%d(%d,a%d) s2=%d(%d,a%d) s36=%d(%d,a%d) s37=%d(%d,a%d) s200=%d(%d,a%d) "
             "ml160=%d/%d ml172=%d/%d ml173=%d/%d\n",
             usedLoop, usedUnroll, steps, dfOpt ? dfOpt->n : 0,
             tomaReady ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0),
             toma2Ready ? dfOpt->toma2.nm : (dfOpt ? dfOpt->n : 0),
-            tomaCut, tomaCut2, atomTomaCut, nMerged, steps, nMerged1, nMerged2, nAtomC, steps, nLate, steps,
+            tomaCut, rawTomaCut, tierStateStr(t1State),
+            tomaCut2, rawTomaCut2, tierStateStr(t2State),
+            atomTomaCut, rawAtomTomaCut, nMerged, steps, nMerged1, nMerged2, nAtomC, steps, nLate, steps,
             atM(1), atN(1), atA(1), atM(2), atN(2), atA(2),
             atM(36), atN(36), atA(36), atM(37), atN(37), atA(37), atM(200), atN(200), atA(200),
             atM(160), atL(160), atM(172), atL(172), atM(173), atL(173));
@@ -1197,27 +1247,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
   const int loopSteps = steps - 1;
   const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
-  if (toma2Ready && unroll > 1 && tomaCut2 > 2 && tomaCut2 <= steps) {
-    const int c2A = (lateEligible && cutStep > 2 && cutStep <= steps) ? cutStep : (steps + 1);
-    const int c1RawA = (trimCut < c2A) ? (c2A - (c2A - trimCut) / unroll * unroll) : c2A;
-    const int c1A = (c1RawA < c2A && c1RawA > 1) ? c1RawA : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-    const int rem2 = ((c1A - tomaCut2) % unroll + unroll) % unroll;
-    if (rem2 > 0 && tomaCut2 + rem2 < c1A) {
-      const int cand = tomaCut2 - (unroll - rem2);
-      const int minC = (tomaReady && tomaCut > 1) ? (tomaCut + 1) : 3;
-      if (cand >= minC) tomaCut2 = cand;
-    }
-    if (tomaReady && tomaCut > 2 && tomaCut < tomaCut2) {
-      const int rem1 = ((tomaCut2 - tomaCut) % unroll + unroll) % unroll;
-      if (rem1 > 0 && tomaCut - (unroll - rem1) >= 3) {
-        const int cand1 = tomaCut - (unroll - rem1);
-        if (cand1 >= 3) tomaCut = cand1;
-      }
-    }
-    if (tomaReady) dfOpt->toma.tomaSteps = tomaCut - 1;
-    dfOpt->toma2.tomaSteps = tomaCut2 - (tomaReady ? tomaCut : 1);
-  }
-  if (atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
+  // Keep Tier-1 / Tier-2 sigma boundaries strictly invariant to loopPath and AF3_LOOP_UNROLL:
+  // pushSpan splits any non-multiple remainder into a 1-step prefix before the unrolled body.
+  if (loopPath && atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
     const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
     const int c02 = (toma2Ready && tomaCut2 > 1) ? std::min(tomaCut2, steps + 1) : 1;
     const int c2 = (lateEligible && cutStep > 2 && cutStep <= steps) ? cutStep : (steps + 1);
@@ -1243,10 +1275,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (dfOpt) dfOpt->preWinWant = 0;
 #endif
   if (anyTrace) {
-    fprintf(stderr, "[TOMA_STEPS] steps=%d tomaCut=%d (tomaSteps=%d, sig=%.1f) toma2Cut=%d (toma2Steps=%d, sig2=%.1f) atomTomaCut=%d (atomSteps=%d, sig=%.1f)\n",
-            steps, tomaCut, tomaReady ? (tomaCut - 1) : 0, effectiveTomaSigma(),
-            tomaCut2, toma2Ready ? (tomaCut2 - (tomaReady ? tomaCut : 1)) : 0, effectiveTomaSigma2(),
-            atomTomaCut, atomTomaReady ? (atomTomaCut - 1) : 0, effectiveAtomTomaSigma());
+#if CUDART_VERSION >= 12040
+    const int logLoop = loopPath ? 1 : 0, logUnroll = unroll;
+#else
+    const int logLoop = 0, logUnroll = 1;
+#endif
+    fprintf(stderr,
+            "[TOMA_STEPS] steps=%d loop=%d unroll=%d tomaCut=%d(raw=%d,steps=%d,sig=%.1f,state=%s) "
+            "toma2Cut=%d(raw=%d,steps=%d,sig2=%.1f,state=%s) atomTomaCut=%d(raw=%d,steps=%d,sig=%.1f)\n",
+            steps, logLoop, logUnroll,
+            tomaCut, rawTomaCut, tomaReady ? (tomaCut - 1) : 0, effectiveTomaSigma(), tierStateStr(t1State),
+            tomaCut2, rawTomaCut2, toma2Ready ? (tomaCut2 - (tomaReady ? tomaCut : 1)) : 0, effectiveTomaSigma2(), tierStateStr(t2State),
+            atomTomaCut, rawAtomTomaCut, atomTomaReady ? (atomTomaCut - 1) : 0, effectiveAtomTomaSigma());
   }
   // Default on in 8-bit --approx=2, by noise level and so at any step count or schedule: from the first step that ends below 8.2 A
   // (AF3_DTRIM16_SIGMA; moved up to whole loop bodies, as c1 below) to the first step that ends below .08 A; steps 93..160 of
