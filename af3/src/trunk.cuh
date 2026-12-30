@@ -5797,15 +5797,15 @@ struct TrunkTomaPhase {
   int* d_gs = nullptr; int* d_gl = nullptr; int* d_t2m = nullptr;
 };
 struct TrunkTomaDevBuf {
-  int* buf[2][3] = {};   // [phase 0..1][0=gs, 1=gl, 2=t2m]
-  size_t cap[2][3] = {};
+  int* buf[3][3] = {};   // [phase 0..2][0=gs, 1=gl, 2=t2m]
+  size_t cap[3][3] = {};
 };
 inline LF_TLS TrunkTomaDevBuf TRUNK_TOMA_DEV;
 inline LF_TLS bool TRUNK_TOMA_DEV_HOOKED = false;
 inline int* trunkTomaDevEnsure(int phase, int slot, size_t count) {
   if (!TRUNK_TOMA_DEV_HOOKED) {
     FORGET_HOOKS.push_back([] {
-      for (int ph = 0; ph < 2; ++ph)
+      for (int ph = 0; ph < 3; ++ph)
         for (int sl = 0; sl < 3; ++sl) {
           if (TRUNK_TOMA_DEV.buf[ph][sl]) CK(cudaFree(TRUNK_TOMA_DEV.buf[ph][sl]));
           TRUNK_TOMA_DEV.buf[ph][sl] = nullptr;
@@ -5830,9 +5830,9 @@ inline int* trunkTomaDevEnsure(int phase, int slot, size_t count) {
 struct TrunkTomaPlan {
   bool ready = false;
   bool staggerReady = false;
-  int n = 0, g = 2, nProtEnt = 0, nProtChains = 0, nAnchors = 0, pickMode = 0, effPasses = -1;
+  int n = 0, g = 2, nProtEnt = 0, nProtChains = 0, nAnchors = 0, pickMode = 0, effPasses = -1, pyrG4Passes = 0;
   float keep = 0.20f;
-  TrunkTomaPhase ph[2];
+  TrunkTomaPhase ph[3];
   std::string reason = "off";
 };
 inline LF_TLS TrunkTomaPlan TRUNK_TOMA_PLAN;
@@ -6331,8 +6331,12 @@ inline void prepareTrunkTomaPlan(const Trunk& t, const std::vector<float>* chain
   static const float adaptKMax = getenv("AF3_TRUNK_TOMA_ADAPT_KMAX") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_KMAX")), 0.2f, 1.0f) : 1.0f;
   static const int adaptMaxP = getenv("AF3_TRUNK_TOMA_ADAPT_MAXP") ? atoi(getenv("AF3_TRUNK_TOMA_ADAPT_MAXP")) : 1;
   static const float adaptPThr = getenv("AF3_TRUNK_TOMA_ADAPT_PTHR") ? (float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_PTHR")) : 0.40f;
+  static const int pyrG4Env = getenv("AF3_TRUNK_TOMA_PYR_G4") ? std::max(0, atoi(getenv("AF3_TRUNK_TOMA_PYR_G4"))) : 0;
   std::vector<float> chainKeep(std::max(1, nCh), keep);
   std::vector<float> chainRisk(std::max(1, nCh), 0.f);
+  std::vector<uint8_t> chainHasConv(std::max(1, nCh), 0u);
+  float meanRisk = 1.f;
+  bool hasConvEvidence = false;
   if (adaptMode > 0 && needIntra && nCh > 0) {
     double rSum = 0.0, wSum = 0.0;
     for (int a = 0; a < nCh; ++a) {
@@ -6351,16 +6355,23 @@ inline void prepareTrunkTomaPlan(const Trunk& t, const std::vector<float>* chain
       std::nth_element(vstat.begin(), vstat.begin() + vstat.size() / 2, vstat.end());
       const float stat = vstat[vstat.size() / 2];
       const float r = std::clamp((adaptHi - stat) / std::max(adaptHi - adaptLo, 1e-6f), 0.f, 1.f);
+      chainHasConv[a] = 1u;
       chainRisk[a] = r;
       chainKeep[a] = keep + r * (adaptKMax - keep);
       rSum += (double)r * (double)vstat.size();
       wSum += (double)vstat.size();
     }
-    const float meanRisk = (wSum > 0.0) ? (float)(rSum / wSum) : 0.f;
-    if (adaptMaxP >= 0 && meanRisk >= adaptPThr) p.effPasses = std::min(ttPasses, adaptMaxP);
+    if (wSum > 0.0) {
+      hasConvEvidence = true;
+      meanRisk = (float)(rSum / wSum);
+    }
+    if (hasConvEvidence) {
+      if (adaptMaxP >= 0 && meanRisk >= adaptPThr) p.effPasses = std::min(ttPasses, adaptMaxP);
+      else if (pyrG4Env > 0 && meanRisk > 0.05f && ttPasses > 3) p.effPasses = 3;
+    }
     if (trunkTomaTraceOn()) {
-      fprintf(stderr, "[TRUNK_TOMA_ADAPT] mode=%d meanRisk=%.3f effPasses=%d lo=%.2f hi=%.2f\n",
-              adaptMode, meanRisk, p.effPasses, adaptLo, adaptHi);
+      fprintf(stderr, "[TRUNK_TOMA_ADAPT] mode=%d conv=%d meanRisk=%.3f effPasses=%d lo=%.2f hi=%.2f\n",
+              adaptMode, (int)hasConvEvidence, meanRisk, p.effPasses, adaptLo, adaptHi);
     }
   }
 
@@ -6644,6 +6655,50 @@ inline void prepareTrunkTomaPlan(const Trunk& t, const std::vector<float>* chain
       const int oddShift = std::max(1, g / 2);
       p.staggerReady = buildPhase(oddShift, 1, p.ph[1]);
     }
+  }
+  // Optional coarse-to-medium-to-fine G=4 early pyramid passes (phase 2), strictly requiring valid V_frac convergence evidence.
+  // Per-chain gate: any chain lacking convergence evidence or with chainRisk >= 0.05 stays on G=2 + its adapted chainKeep[c].
+  static const float pyrG4Keep = getenv("AF3_TRUNK_TOMA_PYR_KEEP") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_PYR_KEEP")), 0.f, 0.90f) : 0.30f;
+  if (pyrG4Env > 0 && hasConvEvidence && meanRisk < 0.05f && g < 4) {
+    auto chainAllowG4 = [&](int idx) -> bool {
+      const int cid = (idx < (int)hCidOf.size()) ? hCidOf[idx] : -1;
+      return cid >= 0 && cid < (int)chainHasConv.size() && chainHasConv[cid] != 0u && chainRisk[cid] < 0.05f;
+    };
+    auto isP4 = [&](int idx) -> bool {
+      if (!chainAllowG4(idx)) return isProt(idx);
+      if (isAnchor[idx] != 0u || (shortMax > 0 && asymLen[asymId[idx]] <= shortMax)) return true;
+      if (usePct) {
+        const float pct = (*activePct)[idx];
+        if (pct >= 0.9999f || pct >= (1.f - pyrG4Keep)) return true;
+      }
+      return false;
+    };
+    std::vector<int> gs4, gl4, t2m4(n, 0);
+    int mg4 = 0, sg4 = 0;
+    for (int i = 0; i < n;) {
+      if (!isStdProt(i) || isP4(i)) {
+        const int id = (int)gs4.size();
+        gs4.push_back(i); gl4.push_back(1); t2m4[i] = id; ++sg4; ++i;
+        continue;
+      }
+      const bool allow4 = chainAllowG4(i);
+      int runEnd = i;
+      while (runEnd < n && asymId[runEnd] == asymId[i] && isStdProt(runEnd) && !isP4(runEnd)) ++runEnd;
+      int pos = i;
+      while (pos < runEnd) {
+        const int rem = runEnd - pos;
+        int len = allow4 ? ((rem >= 4) ? 4 : ((rem >= 2) ? rem : 1))
+                         : ((rem >= g) ? g : ((rem >= 2) ? 2 : 1));
+        if (allow4 && rem == 5) len = 3; // avoid trailing singleton
+        const int id = (int)gs4.size();
+        gs4.push_back(pos); gl4.push_back(len);
+        for (int k = 0; k < len; ++k) t2m4[pos + k] = id;
+        if (len > 1) ++mg4; else ++sg4;
+        pos += len;
+      }
+      i = runEnd;
+    }
+    if (uploadPhase(gs4, gl4, t2m4, mg4, sg4, 2, p.ph[2])) p.pyrG4Passes = pyrG4Env;
   }
   p.g = g; p.keep = keep; p.ready = true; p.reason = "ok";
   if (trunkTomaTraceOn()) {
@@ -7323,7 +7378,8 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
-  const int ttPhIdx = (TRUNK_TOMA_PLAN.staggerReady && (TRUNK_TOMA_PHASE & 1)) ? 1 : 0;
+  const int ttPhIdx = (TRUNK_TOMA_PHASE == 2 && TRUNK_TOMA_PLAN.ph[2].ready) ? 2
+                    : ((TRUNK_TOMA_PLAN.staggerReady && (TRUNK_TOMA_PHASE & 1)) ? 1 : 0);
   const TrunkTomaPhase& ttCur = TRUNK_TOMA_PLAN.ph[ttPhIdx];
   const bool ttActive = std::is_same_v<T, half> && TRUNK_TOMA_PASS && TRUNK_TOMA_PLAN.ready && ttCur.ready &&
                         TRUNK_TOMA_PLAN.n == t.n && t.p16 && t.C == 128 && !sharded(t) && !TIGHT_STACK &&

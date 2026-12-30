@@ -957,13 +957,13 @@ static int foldMain(int argc, char** argv) {
     cudaGraphExec_t trunkGraph = nullptr;
     cudaGraphExec_t trunkGraphA = nullptr;     // (q534 AF3_CAPSPLIT: the pass's first part, launched before trunkGraph)
     cudaGraphExec_t trunkGraphSpReuse = nullptr;   // (#1244: zero-launch reuse graph when AF3_FL_SP_SEL skips selector)
-    cudaGraphExec_t ttGraph[2] = { nullptr, nullptr };
-    bool ttSized[2] = { false, false };
+    cudaGraphExec_t ttGraph[3] = { nullptr, nullptr, nullptr };
+    bool ttSized[3] = { false, false, false };
     auto destroyTrunkGraphs = [&]() {
       if (trunkGraph)        { CK(cudaGraphExecDestroy(trunkGraph));        trunkGraph        = nullptr; }
       if (trunkGraphA)       { CK(cudaGraphExecDestroy(trunkGraphA));       trunkGraphA       = nullptr; }
       if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
-      for (int q = 0; q < 2; ++q) {
+      for (int q = 0; q < 3; ++q) {
         if (ttGraph[q]) { CK(cudaGraphExecDestroy(ttGraph[q])); ttGraph[q] = nullptr; }
         ttSized[q] = false;
       }
@@ -1400,11 +1400,15 @@ static int foldMain(int argc, char** argv) {
         const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTT = TRUNK_TOMA_PLAN.ready && pass >= ttP0 && pass < ttP1;
-        const int wantTTPh = (wantTT && TRUNK_TOMA_PLAN.staggerReady) ? ((pass - ttP0) & 1) : 0;
+        auto ttPhaseForPass = [&](int q) -> int {
+          const int rel = q - ttP0;
+          if (TRUNK_TOMA_PLAN.pyrG4Passes > 0 && TRUNK_TOMA_PLAN.ph[2].ready && rel < TRUNK_TOMA_PLAN.pyrG4Passes) return 2;
+          return TRUNK_TOMA_PLAN.staggerReady ? (rel & 1) : 0;
+        };
+        const int wantTTPh = wantTT ? ttPhaseForPass(pass) : 0;
         if (wantTT) {
           for (int q = pass; q < ttP1; ++q) {
-            const int qPh = TRUNK_TOMA_PLAN.staggerReady ? ((q - ttP0) & 1) : 0;
-            if (qPh == wantTTPh) ++remTTPhase;
+            if (ttPhaseForPass(q) == wantTTPh) ++remTTPhase;
           }
         }
         const bool wantTK = !wantTT && fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
@@ -1465,7 +1469,8 @@ static int foldMain(int argc, char** argv) {
           const bool prevSp = fl90::SPARSE_PASS;
           const bool prevTT = TRUNK_TOMA_PASS;
           const int prevTTPh = TRUNK_TOMA_PHASE;
-          const bool ttPhaseOnlyFlip = (prevTT && wantTT && prevTTPh != wantTTPh && wantC == lfmath::TRUNK_COARSE && wantTK == fl90::TRI_KEY_PASS && wantSp == fl90::SPARSE_PASS);
+          const bool ttPhaseOnlyFlip = (prevTT && wantTT && prevTTPh != wantTTPh && prevTTPh != 2 && wantTTPh != 2 &&
+                                        wantC == lfmath::TRUNK_COARSE && wantTK == fl90::TRI_KEY_PASS && wantSp == fl90::SPARSE_PASS);
           if (!ttPhaseOnlyFlip) destroyTrunkGraphs();
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
@@ -1553,10 +1558,10 @@ static int foldMain(int argc, char** argv) {
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
       const bool useTTGraph = TRUNK_TOMA_PASS;
-      const int ttSlot = TRUNK_TOMA_PHASE & 1;
+      const int ttSlot = (TRUNK_TOMA_PHASE == 2 && TRUNK_TOMA_PLAN.ph[2].ready) ? 2 : (TRUNK_TOMA_PHASE & 1);
       // Only capture/replay a coarse TT graph when every coarse pass shares one nm (different staggered nm0 != nm1
       // alias padded pair/triangle scratch planes whose tail zeroing happens host-side on geomEnter/zeroedGt).
-      const bool ttCanGraph = !TRUNK_TOMA_PLAN.staggerReady || (TRUNK_TOMA_PLAN.ph[0].nm == TRUNK_TOMA_PLAN.ph[1].nm);
+      const bool ttCanGraph = (ttSlot == 2) || !TRUNK_TOMA_PLAN.staggerReady || (TRUNK_TOMA_PLAN.ph[0].nm == TRUNK_TOMA_PLAN.ph[1].nm);
       const bool useReuseGraph = !useTTGraph && wantSpReuse && !wantSpSel;
       cudaGraphExec_t& activeGraph = useTTGraph ? ttGraph[ttSlot] : (useReuseGraph ? trunkGraphSpReuse : trunkGraph);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
@@ -1572,7 +1577,7 @@ static int foldMain(int argc, char** argv) {
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
           (!activeGraph && ((!useTTGraph && !recycledEagerly) || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
-        if (!useTTGraph || (!ttSized[0] && !ttSized[1])) SCRATCH_ASKED.clear();
+        if (!useTTGraph || (!ttSized[0] && !ttSized[1] && !ttSized[2])) SCRATCH_ASKED.clear();
         if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
           const int curNm = useTTGraph ? TRUNK_TOMA_PLAN.ph[ttSlot].nm : t.n;
           fprintf(stderr, "[TRUNK_TOMA_PASS] pass=%d tt=%d ph=%d nm=%d mode=eager capSplit=0 tci8_paused=%d\n",
