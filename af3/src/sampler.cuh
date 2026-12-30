@@ -1442,22 +1442,24 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           warmedQkWin = warmKey;
         }
       }
-      // Eagerly warm every active merged (tier, phase) shape not already run on step 1 once per (scratch gen, n, ns, tier, ph, nm, atoma)
+      // Eagerly warm every active merged (tier, phase) shape not already run on step 1 once per (scratch gen, n, ns, tier, ph, nm, atoma, win, fine8A)
       // outside CUDA graph capture so all weight packs, scratch buffers, and kernel attributes exist before capture.
       if (tomaReady || toma2Ready) {
-        static LF_TLS std::set<std::tuple<uint64_t, int, int, int, int, int, bool>> warmedTomaShapes;
+        static LF_TLS std::set<std::tuple<uint64_t, int, int, int, int, int, bool, bool, bool>> warmedTomaShapes;
         static const bool hookWarmedTomaShapes = (FORGET_HOOKS.push_back([] { warmedTomaShapes.clear(); }), true);
         (void)hookWarmedTomaShapes;
         const int s1Tier = isToma(1);
         const int s1Ph = (s1Tier > 0) ? tomaPhaseForStep(1, isTierStagger(s1Tier)) : 0;
         if (s1Tier > 0) {
-          warmedTomaShapes.insert(std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, s1Tier, s1Ph, tomaNmFor(s1Tier, s1Ph), isAtomToma(1)));
+          warmedTomaShapes.insert(std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, s1Tier, s1Ph, tomaNmFor(s1Tier, s1Ph), isAtomToma(1), false, fine8ACut <= 1));
         }
         auto warmTomaShape = [&](int tier, int ph, int sampleStep) {
           if (sampleStep < 2 || sampleStep > steps) return;
           const int nmW = tomaNmFor(tier, ph);
           const bool warmAtoma = isAtomToma(sampleStep);
-          const auto tKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, tier, ph, nmW, warmAtoma);
+          const bool warmWin = isQkWin(sampleStep);
+          const bool warmFine8A = sampleStep >= fine8ACut;
+          const auto tKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, tier, ph, nmW, warmAtoma, warmWin, warmFine8A);
           if (!warmedTomaShapes.insert(tKey).second) return;
           const DtLnPlan svPlan = DT_LN_PLAN, svUsed = DT_LN_USED;
           const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE, svFine8A = lfmath::DIFF_FINE_8A;
@@ -1467,15 +1469,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, sampleStep - 1, 1, false, tier);
           dtCondOffZero();
           TOMA_ACTIVE = tier; TOMA_PHASE = ph; ATOM_TOMA_ACTIVE = warmAtoma;
-          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = sampleStep >= fine8ACut; lfmath::DIFF_QKVG8_WIN = isQkWin(sampleStep);
+          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = warmFine8A; lfmath::DIFF_QKVG8_WIN = warmWin;
           denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]);
           TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
           DT_PRE_ON = svPre; DT_LAST_RES = svLast;
         };
-        if (tomaStagger1 && tomaCut > 2) {
-          warmTomaShape(1, tomaPhaseForStep(2, true), 2);
+        if (tomaReady && tomaCut > 2) {
+          warmTomaShape(1, tomaPhaseForStep(2, tomaStagger1), 2);
+          if (tomaStagger1 && tomaCut > 3) warmTomaShape(1, tomaPhaseForStep(3, true), 3);
         }
         if (toma2Ready) {
           const int t2First = std::max(2, tomaReady ? tomaCut : 2);
