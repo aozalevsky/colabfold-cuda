@@ -8657,6 +8657,8 @@ inline void tick() {
     if (!on || capturingNow()) return;
     CK(cudaMalloc(&REC, (1 + 3 * SITES) * sizeof(int))); CK(cudaMalloc(&MX, (size_t)STEPS * SITES * sizeof(int)));
     CK(cudaMemset(REC, 0, (1 + 3 * SITES) * sizeof(int))); CK(cudaMemset(MX, 0, (size_t)STEPS * SITES * sizeof(int)));
+    CK(cudaMalloc(&PK, (size_t)STEPS * SLOTS * sizeof(int))); CK(cudaMemset(PK, 0, (size_t)STEPS * SLOTS * sizeof(int)));
+    if (const char* pe = getenv("LF_DBG_PEEK")) sscanf(pe, "%d:%d:%d", &PEEK[0], &PEEK[1], &PEEK[2]);
   }
   tickK<<<1, 1, 0, STREAM>>>(REC);
 }
@@ -8667,7 +8669,7 @@ inline void report() {
   CK(cudaMemcpy(rec, REC, sizeof rec, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(mx.data(), MX, mx.size() * sizeof(int), cudaMemcpyDeviceToHost));
   static const char* const name[SITES] = { "noisy positions", "scaled positions", "encoder token act", "transformer out", "decoder update", "denoised positions",
-                                           "encoder atom act f32", "encoder atom act f16", "encoder projection f16", "chiral gradients", "encoder start act f32" };
+                                           "encoder atom act f32", "encoder atom act f16", "encoder projection f16", "chiral gradients", "encoder start act f32", "encoder projection f32" };
   auto fl = [](int b) { float v; memcpy(&v, &b, 4); return v; };
   fprintf(stderr, "dbg seam: %d steps\n", rec[0]);
   int first = 0;
@@ -8685,6 +8687,16 @@ inline void report() {
     fprintf(stderr, "dbg seam: step %d largest finite magnitude:", st);
     for (int s = 0; s < SITES; ++s) fprintf(stderr, " %s %g;", name[s], fl(mx[(size_t)(st - 1) * SITES + s]));
     fprintf(stderr, "\n");
+  }
+  if (PEEKED[0] || PEEKED[1] || PEEKED[2]) {
+    std::vector<int> pk((size_t)STEPS * SLOTS);
+    CK(cudaMemcpy(pk.data(), PK, pk.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    static const char* const slot[SLOTS] = { "projection f16", "f64 dot of the f16 row with the f16 weights", "projection f32" };
+    for (int st = lo; st <= hi; ++st) {
+      fprintf(stderr, "dbg seam: step %d element (sample %d, query row %d, channel %d):", st, PEEK[0], PEEK[1], PEEK[2]);
+      for (int k = 0; k < SLOTS; ++k) if (PEEKED[k]) fprintf(stderr, " %s %.9g (bits %08x);", slot[k], fl(pk[(size_t)(st - 1) * SLOTS + k]), (unsigned)pk[(size_t)(st - 1) * SLOTS + k]);
+      fprintf(stderr, "\n");
+    }
   }
   float top[SITES] = {}; int at[SITES] = {};
   for (int st = 0; st < (first ? first - 1 : steps); ++st) for (int s = 0; s < SITES; ++s) { const float v = fl(mx[(size_t)st * SITES + s]); if (v > top[s]) { top[s] = v; at[s] = st + 1; } }

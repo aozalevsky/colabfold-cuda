@@ -3201,10 +3201,13 @@ inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, boo
 // act, 3 transformer out, 4 decoder update, 5 denoised positions, 6 encoder atom act (f32, after the blocks), 7 the same in
 // 16 bits, 8 its 16-bit projection for the aggregation.
 namespace dbgseam {
-constexpr int STEPS = 1024, SITES = 11;
+constexpr int STEPS = 1024, SITES = 12, SLOTS = 3;
 inline LF_TLS int* REC = nullptr;   // [0] steps, [1 + s] first step with a non-finite value at site s, [1 + SITES + s] an element of it (+1), [1 + 2 SITES + s] how many at that step
 inline LF_TLS int* MX = nullptr;    // [step][site] float bits of the largest finite magnitude
 inline LF_TLS size_t PER[SITES] = {}; inline LF_TLS int UNIT[SITES] = {}; inline LF_TLS int DENSE = 1;
+inline LF_TLS int* PK = nullptr;    // [step][slot] float bits of one chosen element: 0 the f16 projection, 1 the f64 dot of its f16 row with the f16 weights, 2 the f32 projection
+inline LF_TLS int PEEK[3] = { 0, 543, 267 };   // sample, query row, channel (LF_DBG_PEEK=s:r:c)
+inline LF_TLS bool PEEKED[SLOTS] = {};
 __global__ void tickK(int* rec) { rec[0]++; }
 __device__ __forceinline__ float asF(float v) { return v; }
 __device__ __forceinline__ float asF(half v) { return __half2float(v); }
@@ -3225,6 +3228,24 @@ __global__ void scanK(const T* p, size_t count, const float* mask, size_t atoms,
     if (prev == 0) rec[1 + SITES + site] = (int)(bad < 0x7ffffffeu ? bad + 1 : 0x7fffffffu);
     if (prev == 0 || prev == st) atomicAdd(&rec[1 + 2 * SITES + site], nbad);
   }
+}
+template <class T>
+__global__ void peekK(const T* p, size_t at, const int* rec, int* pk, int slot) {
+  const int st = rec[0];
+  if (st >= 1 && st <= STEPS) pk[(st - 1) * SLOTS + slot] = __float_as_int(asF(p[at]));
+}
+// the chosen element of X W again, in f64 from the f16 operands: X's row (in) with W's column (W row-major in x out)
+__global__ void dotK(const half* x, const half* w, int in, int out, int ch, const int* rec, int* pk, int slot) {
+  double s = 0;
+  for (int i = 0; i < in; ++i) s += (double)__half2float(x[i]) * (double)__half2float(w[(size_t)i * out + ch]);
+  const int st = rec[0];
+  if (st >= 1 && st <= STEPS) pk[(st - 1) * SLOTS + slot] = __float_as_int((float)s);
+}
+template <class T>
+inline void peek(int slot, const T* p, size_t at) {
+  if (!REC) return;
+  PEEKED[slot] = true;
+  peekK<T><<<1, 1, 0, STREAM>>>(p, at, REC, PK, slot);
 }
 template <class T>
 inline void scan(int site, const T* p, size_t count, int unit, const float* mask = nullptr, size_t atoms = 1) {
@@ -3340,7 +3361,8 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual, o.slotRope };
   static const bool aggr16 = hopperKernels();
   static const bool fuseHalve = true;
-  const bool useAggr16 = ATOM_HALF && (aggr16 || atom80::useAggr16()) && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
+  static LF_TLS const bool dbgFix = getenv("LF_DBG_FIX") != nullptr;      // DIAGNOSTIC ONLY: the proposed fix (useAggr16 also needs !chiral), at run time
+  const bool useAggr16 = ATOM_HALF && (aggr16 || atom80::useAggr16()) && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1 && !(dbgFix && chiral);
   half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
   bool didAct16 = false;
   bool prevFolded = false;
@@ -3377,6 +3399,18 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     if (dbgHere) dbgseam::scan(7, act16, qRows * C, C);
     linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     if (dbgHere) dbgseam::scan(8, projected, qRows * o.perToken, o.perToken);
+    if (dbgHere && dbgseam::REC) {      // the same projection again in f32 (float operands), beside the fold; and one element three ways
+      float* shadow = scratch<float>("dbg.enc.aggr32", qRows * o.perToken);
+      linear<float, float>(act, shadow, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+      dbgseam::scan(11, shadow, qRows * o.perToken, o.perToken);
+      const size_t row = (size_t)dbgseam::PEEK[0] * q1 + dbgseam::PEEK[1];
+      if (row < qRows && dbgseam::PEEK[2] < o.perToken) {
+        dbgseam::peek(0, projected, row * o.perToken + dbgseam::PEEK[2]);
+        dbgseam::PEEKED[1] = true;
+        dbgseam::dotK<<<1, 1, 0, STREAM>>>(act16 + row * C, Wh(E + ".projectAtomFeaturesForAggr"), C, o.perToken, dbgseam::PEEK[2], dbgseam::REC, dbgseam::PK, 1);
+        dbgseam::peek(2, shadow, row * o.perToken + dbgseam::PEEK[2]);
+      }
+    }
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
     static const bool stepFuse = true;
@@ -3401,6 +3435,11 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
     const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
     linear<float, float>(act + r0 * C, projected + r0 * o.perToken, R, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    if (dbgHere && dbgseam::REC) {      // DIAGNOSTIC ONLY
+      dbgseam::scan(11, projected, qRows * o.perToken, o.perToken);
+      const size_t row = (size_t)dbgseam::PEEK[0] * q1 + dbgseam::PEEK[1];
+      if (row < qRows && dbgseam::PEEK[2] < o.perToken) dbgseam::peek(2, projected, row * o.perToken + dbgseam::PEEK[2]);
+    }
   }
   // the gather back to token atoms fused into the mean: the gathered tensor was atoms x 768 floats
   // a sample, written and read again every step (96 MB at 261 tokens and five samples)
