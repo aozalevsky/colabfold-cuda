@@ -463,7 +463,9 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     // (claude: and on trianglePlaneSize's 128-byte rows the GH200 tiles transfer - H100 SXM ABAB, the same bytes: m 1008 at ld
     // 1024 tile 184 -22.6 ms (197 -21.7), m 1200 at ld 1216 tile 201 -6.6 ms; GH200 -46 / -21 ms; m 800 at ld 832 tile 29
     // -10.8 ms SXM / -10.2 ms GH200. Only at the aligned stride: at ld == m they lost on the SXM)
-    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184 : (np == 800 && ld == 832) ? 29
+    // (opt-in AF3_TC16_T800=1: at np=800 ld=832 prefer tile 30 (160x128_TNN, exact M=5*160 cover) over tile 29 (128x160_TNT); byte-exact)
+    static const bool tc16T800 = getenv("AF3_TC16_T800") && atoi(getenv("AF3_TC16_T800")) != 0;
+    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184 : (np == 800 && ld == 832) ? (tc16T800 ? 30 : 29)
                        : (np == 1008 && ld == 1024) ? 184 : (np == 1200 && ld == 1216) ? 201 : 0;
     // (fable + claude #717, off-grid generality, not a score item: the widths BETWEEN the measured ones take the heuristic's first
     // candidate, and next to 1,400 that is a coop tile: 1,376 and 1,392 tokens ran MORE milliseconds a contraction than 1,400.
