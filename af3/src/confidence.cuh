@@ -1147,27 +1147,33 @@ inline int confTomaPlan(int n) {
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
   const int C = (int)M.meta("confidence.pairChannels");
   if (C != 128 || shortPair((size_t)n * n, C)) return n;
+  const size_t sn = (size_t)n;
+  if (M.len("batch.asymId") < sn) return n;
   const int* asymId = M.i("batch.asymId");
-  const float* hSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
-  const size_t hSeqLen = hSeq ? M.len("batch.seqMask") : 0;
-  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
-  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
-  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
-  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  const bool hasSeq = M.has("batch.seqMask");
+  if (hasSeq && M.len("batch.seqMask") < sn) return n;
+  const float* hSeq = hasSeq ? M.f("batch.seqMask") : nullptr;
+  const int* isLig = (M.has("batch.isLigand") && M.len("batch.isLigand") >= sn) ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = (M.has("batch.isDna") && M.len("batch.isDna") >= sn) ? M.i("batch.isDna") : nullptr;
+  const int* isRna = (M.has("batch.isRna") && M.len("batch.isRna") >= sn) ? M.i("batch.isRna") : nullptr;
+  const int* isMod = (M.has("batch.isModified") && M.len("batch.isModified") >= sn) ? M.i("batch.isModified") : nullptr;
   // When AF3_CONF_TOMA_MULTW=1, default AF3_CONF_TOMA_PROT_ONLY=1 skips confidence merging on mixed NA/ligand jobs
   // so the first comparison isolates protein-only complexes with a fixed per-job replay-safe plan (set =0 for mixed A/B).
+  // Fail closed to the full confidence pass whenever required non-protein metadata is absent or truncated (< n).
   const bool multW = confTomaMultWEnv();
   static const int protOnlyRaw = getenv("AF3_CONF_TOMA_PROT_ONLY") ? atoi(getenv("AF3_CONF_TOMA_PROT_ONLY")) : -1;
   const bool protOnly = (protOnlyRaw >= 0) ? (protOnlyRaw != 0) : multW;
   if (protOnly) {
+    if (!isLig || !isDna || !isRna || !isMod) return n;
     for (int i = 0; i < n; ++i) {
-      if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) continue;
-      if ((isLig && isLig[i]) || (isDna && isDna[i]) || (isRna && isRna[i])) return n;
+      if (hSeq && !(hSeq[i] > 0.f)) continue;
+      if (isLig[i] || isDna[i] || isRna[i]) return n;
     }
   }
   auto stdProt = [&](int i) -> bool {
-    if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) return false;
-    return !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
+    if (hSeq && !(hSeq[i] > 0.f)) return false;
+    if (!isLig || !isDna || !isRna || !isMod) return false;
+    return !isLig[i] && !isDna[i] && !isRna[i] && !isMod[i];
   };
   for (int i = 0; i < n;) {
     int len = 1;
