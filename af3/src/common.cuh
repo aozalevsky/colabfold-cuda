@@ -398,16 +398,29 @@ inline bool fl4x3B32On(int n) {
 // store one row's slot at a time, so the missing rows' slots of the last group are never written; the readers load them with
 // the box. AF3_BLK32K_PAD_FILL=<byte> fills the last group before every writer launch (poison test only; default: no fill).
 // Level 2 only. Room, compact Q: 256 n^2 + 32,768 * rows4 * T bytes inside the rows' 1,024 n^2.
-inline int blk32kPadEnv() { static const int v = getenv("AF3_BLK32K_PAD") ? atoi(getenv("AF3_BLK32K_PAD")) : 2; return v; }
+inline int blk32kPadEnv() { static const int v = getenv("AF3_BLK32K_PAD") ? atoi(getenv("AF3_BLK32K_PAD")) : 3; return v; }
 inline int blk32kPadFill() { static const int v = getenv("AF3_BLK32K_PAD_FILL") ? (int)strtol(getenv("AF3_BLK32K_PAD_FILL"), nullptr, 0) : -1; return v; }
 inline int blk32kRows(int n) { return (n + 3) & ~3; }
 inline bool blk32kPadPass();   // (= SPARSE_PASS, defined with the sparse state below)
 // (v2, Gemini's SXM screen: in the DENSE series a tail of 17..32 keys loses the P8 + ROW_HEADS 4x4 form with Blk32K, +3.4 pct at
 // 1,369-1,371; the pad is therefore tied to the passes that run sparse attention (SPARSE_PASS: false for AF3_FL_SP_MODE=0,
 // --toma, a trunk redo and the dense confidence head - ChatGPT), where writer and reader are launched under the same flag.
-// Value 2 also lifts the n mod 8 rule of the 16-bit packed Q, q16PackedOn: same bytes as value 1 on the measured cases.)
+// Value 2 also lifts the n mod 8 rule of the 16-bit packed Q, q16PackedOn: same bytes as value 1 on the measured cases.
+// Value 3 (default) adds a narrow dense exception intersecting short16To4x3 (qt1 % 4 == 2, 1..16 tail) with the 1,300 Blk32K
+// floor (the 12 unaligned lengths in 1,345..1,359), keeping 1,369..1,371 untouched and excluding overrides that can leave the
+// whole-tensor 4x3 path or trigger 360-row auto-slicing (KITE #8246348516). Set AF3_BLK32K_PAD=2 to roll back dense only.)
 inline bool blk32kPadOn(int n) {
-  if (blk32kPadEnv() <= 0 || (n & 3) == 0 || n < 256 || !lfmath::allowApprox2() || !blk32kPadPass()) return false;
+  if (blk32kPadEnv() <= 0 || (n & 3) == 0 || n < 256 || !lfmath::allowApprox2()) return false;
+  static const bool denseShort16Ok =
+      !(getenv("AF3_FL_SHORT16_4X3") && !atoi(getenv("AF3_FL_SHORT16_4X3"))) &&
+      !(getenv("AF3_FL_S16_RH") && !atoi(getenv("AF3_FL_S16_RH"))) &&
+      !(getenv("AF3_FL_4X4") && atoi(getenv("AF3_FL_4X4")) != 0) &&
+      !(getenv("AF3_FL_4X3") && !atoi(getenv("AF3_FL_4X3"))) &&
+      !getenv("AF3_FL_S16_EF");
+  const bool denseShort16 = (blk32kPadEnv() >= 3) && denseShort16Ok && n >= 1300 && n <= 1408 &&
+                            (((n - 1) % 64) + 1) <= 16 && (((n + 63) / 64) % 4) == 2 &&
+                            !PV_HACC_OFF && !PV_HACC_HOLD && !CONF_LAST_BLOCK;
+  if (!blk32kPadPass() && !denseShort16) return false;
   const size_t T = (size_t)(n + 63) / 64;
   return (size_t)256 * n * n + (size_t)32768 * blk32kRows(n) * T <= (size_t)1024 * n * n;
 }
