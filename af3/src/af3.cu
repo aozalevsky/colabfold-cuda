@@ -2567,7 +2567,7 @@ static int foldMain(int argc, char** argv) {
                               fl90::spLm64Env() <= 0 && fast && hopperKernels() && lfmath::allowApprox2() &&
                               !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && TRUNK_PAIR16 && CONF_HALF &&
                               nConfBlocks == t.n && t.n >= fl90::spConfMinNEnv() && t.n <= fl90::flFastMax(!proc().noFp8);
-      if (useConfP8) triP8BeginConf(true, t.n, wantConfSp ? (int)cn - 1 : 0);     // (AF3_CONF_TCI8 only where the sparse confidence head runs)
+      if (useConfP8) triP8BeginConf(true, nConfBlocks, wantConfSp ? (int)cn - 1 : 0);     // (AF3_CONF_TCI8 only where the sparse confidence head runs)
       const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
 #if LF_FL_SP_DYN
       const unsigned confSpDyn0 = fl90::SP_DYN_LAUNCHES, confSpList0 = fl90::SP_LIST_HITS;

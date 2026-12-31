@@ -3435,26 +3435,25 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
-// fable #1222: the confidence head's pair blocks on merged tokens: opt-in by AF3_CONF_TOMA=g within --approx=2 --toma (default 0 = off
-// since 2026-12-29; g at all lengths). A second pair length inside one process forgets zero-once padding caches.
+// fable #1222: the confidence head's pair blocks on merged tokens: default g=2 within --approx>=2 --toma with measure-preserving
+// multiplicity weights (AF3_CONF_TOMA_MULTW=1) and fail-closed pure-protein gating (AF3_CONF_TOMA_PROT_ONLY=1); AF3_CONF_TOMA=0 disables.
+// A second pair length inside one process forgets zero-once padding caches.
 inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
-inline int confTomaGroup() {
-  if (!lfmath::allowToma()) return 0;
-  // (fable 2026-12-29: OFF by default. The grouped blocks give every key the same weight, so in jobs that mix protein groups with
-  // 1:1 nucleotides / ligand atoms the reported pLDDT is wrong (8wt6: protein chains 15-17 points low against the full head; protein-only
-  // jobs +1..3), and in 8-bit it changed picks on small protein jobs. AF3_CONF_TOMA=2 / 3 still selects it under --toma for tests.)
-  static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 0;
+inline bool confTomaMultWEnv() {
+  static const bool v = !getenv("AF3_CONF_TOMA_MULTW") || atoi(getenv("AF3_CONF_TOMA_MULTW")) != 0;
   return v;
 }
-// (fable #1222, group by length: from 577 tokens the head runs on groups of three - the head's time falls by a further third to a half there,
-// agreement with the full head is one notch looser than with groups of two, coordinates are unchanged. Below 577 groups of two: at 400 tokens
-// three buys no time. AF3_CONF_TOMA=g: that group at every length.)
-inline int confTomaGroupFor(int n) {
-  const int g = confTomaGroup();
-  if (g <= 1 || getenv("AF3_CONF_TOMA")) return g;
-  return n >= 577 ? 3 : 2;
+inline int confTomaGroup() {
+  if (!lfmath::allowToma()) return 0;
+  // Default g=2 under --toma when measure-preserving multiplicity weights are enabled (fail-closed pure-protein gate in
+  // confTomaPlan() bypasses mixed NA/ligand/modified jobs bit-exact and skips small proteins below FUSED_WIDE_MIN_TOKENS).
+  // AF3_CONF_TOMA=0 disables; AF3_CONF_TOMA_MULTW=0 without explicit AF3_CONF_TOMA stays off rather than enabling the
+  // old unweighted path.
+  static const char* raw = getenv("AF3_CONF_TOMA");
+  static const int v = raw ? atoi(raw) : (confTomaMultWEnv() ? 2 : 0);
+  return v;
 }
 // Measure-preserving ToMA multiplicity weights (non-null ONLY inside merged Pairformer / Confidence blocks).
 // Exact equivalence for piecewise-constant groups of size gl[k]:
@@ -3480,6 +3479,25 @@ __global__ void tomaBuildMultWeightsK(const int* __restrict__ gl, float* __restr
   multSqrt[k] = sqrtf(g);
   multLog2[k] = log2f(g);
   multLn[k]   = logf(g);
+}
+__global__ void tomaBuildMultWeightsLiveK(const int* __restrict__ gs, const int* __restrict__ gl,
+                                          const float* __restrict__ seqMask, float* __restrict__ multSqrt,
+                                          float* __restrict__ multLog2, float* __restrict__ multLn, int nm) {
+  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (k >= nm) return;
+  int valid = 0;
+  if (seqMask) {
+    const int s0 = gs[k], len = gl[k];
+    for (int d = 0; d < len; ++d) if (seqMask[s0 + d] > 0.f) ++valid;
+  } else {
+    valid = gl[k];
+  }
+  if (valid <= 0) {
+    multSqrt[k] = 0.f; multLog2[k] = 0.f; multLn[k] = 0.f;
+  } else {
+    const float g = (float)valid;
+    multSqrt[k] = sqrtf(g); multLog2[k] = log2f(g); multLn[k] = logf(g);
+  }
 }
 __global__ void tomaAddGridBiasHalfK(half* __restrict__ bias, const float* __restrict__ multLog2,
                                      int heads, int n, int stride, bool biasTrans) {

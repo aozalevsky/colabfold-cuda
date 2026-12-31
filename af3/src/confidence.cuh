@@ -1024,7 +1024,7 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   out.meanPlddt = sum / std::max(count, 1.0);
 }
 
-// ---- fable #1222 (opt-in AF3_CONF_TOMA=g, default off; level 2 only): the head's pair blocks on merged tokens ----
+// ---- fable #1222 (default g=2 under --approx>=2 --toma with MULTW=1 & PROT_ONLY=1; AF3_CONF_TOMA=0 off): pair blocks on merged tokens ----
 // Groups = up to g consecutive standard-protein tokens of one chain (everything else 1:1). The blocks run on the group means;
 // the CHANGE they make is added back to the full-resolution pair and single, which the heads then read as before.
 template <class PT>
@@ -1057,13 +1057,18 @@ confTomaPoolPairK(const PT* __restrict__ pair, PT* __restrict__ pm, PT* __restri
 template <class PT>
 __global__ void __launch_bounds__(256)
 confTomaUnpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pm, const PT* __restrict__ pm0,
-                    const int* __restrict__ t2m, int n, int nm, float alpha) {
+                    const int* __restrict__ t2m, const int* __restrict__ gl, int n, int nm, float alpha) {
   const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
   const size_t ij = idx >> 4;
   if (ij >= (size_t)n * n) return;
   const int c = (int)(idx & 15) << 3;
   const int i = (int)(ij / (size_t)n), j = (int)(ij - (size_t)i * n);
-  const size_t ab = (size_t)t2m[i] * nm + t2m[j];
+  const int a = t2m[i], b = t2m[j];
+  const size_t ab = (size_t)a * nm + b;
+  if (gl && gl[a] == 1 && gl[b] == 1 && alpha == 1.0f) {
+    *reinterpret_cast<uint4*>(pair + ij * 128 + c) = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
+    return;
+  }
   const uint4 rp = *reinterpret_cast<const uint4*>(pair + ij * 128 + c);
   const uint4 r1 = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
   const uint4 r0 = *reinterpret_cast<const uint4*>(pm0 + ab * 128 + c);
@@ -1087,11 +1092,13 @@ __global__ void confTomaPoolSingleK(const float* __restrict__ single, float* __r
   sm[idx] = v; sm0[idx] = v;
 }
 __global__ void confTomaUnpoolSingleK(float* __restrict__ single, const float* __restrict__ sm, const float* __restrict__ sm0,
-                                      const int* __restrict__ t2m, int n, int Cs, float alpha) {
+                                      const int* __restrict__ t2m, const int* __restrict__ gl, int n, int Cs, float alpha) {
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (size_t)n * Cs) return;
   const int i = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)i * Cs);
-  const size_t m = (size_t)t2m[i] * Cs + c;
+  const int a = t2m[i];
+  const size_t m = (size_t)a * Cs + c;
+  if (gl && gl[a] == 1 && alpha == 1.0f) { single[idx] = sm[m]; return; }
   single[idx] += alpha * (sm[m] - sm0[m]);
 }
 __global__ void confTomaMaskK(const float* __restrict__ seqMask, const float* __restrict__ pairMask, float* __restrict__ seqM,
@@ -1112,21 +1119,42 @@ inline LF_TLS ConfTomaPlan CONF_TOMA_PLAN;
 inline int confTomaPlan(int n) {
   ConfTomaPlan& p = CONF_TOMA_PLAN;
   p.n = n; p.nm = n; p.gs.clear(); p.gl.clear(); p.t2m.assign(n, 0);
-  const int g = confTomaGroupFor(n);
+  const int g = confTomaGroup();
+  const bool multW = confTomaMultWEnv();
   if (g <= 1 || !lfmath::allowToma() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
-      fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
+      TIGHT_STACK || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      M.flag("trunk.dialect.reembedConfidencePair") || M.flag("trunk.dialect.parallelPairformer") ||
+      M.flag("trunk.dialect.triangleMulDivideByLength") || M.flag("trunk.dialect.chaiConfidence") ||
+      M.flag("trunk.dialect.confidenceGlobalNorm")) return n;
+  // When multiplicity weights are active, require a weighted Hopper triangle route (tin90 FP8 or BF16) so triangle
+  // contractions and attention biases can never silently disagree (e.g. if TIN90_P16=0 forces an unweighted fallback).
+  if (multW && !tomaWeightedTriReady()) return n;
   const int C = (int)M.meta("confidence.pairChannels");
   if (C != 128 || shortPair((size_t)n * n, C)) return n;
+  const size_t sn = (size_t)n;
+  if (!M.has("batch.asymId") || M.len("batch.asymId") < sn) return n;
+  if (!M.has("batch.seqMask") || M.len("batch.seqMask") < sn) return n;
   const int* asymId = M.i("batch.asymId");
-  const float* hSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
-  const size_t hSeqLen = hSeq ? M.len("batch.seqMask") : 0;
-  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
-  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
-  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
-  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  const float* hSeq = M.f("batch.seqMask");
+  const int* isLig = (M.has("batch.isLigand") && M.len("batch.isLigand") >= sn) ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = (M.has("batch.isDna") && M.len("batch.isDna") >= sn) ? M.i("batch.isDna") : nullptr;
+  const int* isRna = (M.has("batch.isRna") && M.len("batch.isRna") >= sn) ? M.i("batch.isRna") : nullptr;
+  const int* isMod = (M.has("batch.isModified") && M.len("batch.isModified") >= sn) ? M.i("batch.isModified") : nullptr;
+  // Default AF3_CONF_TOMA_PROT_ONLY=1 skips confidence merging on any job containing live ligands, DNA, RNA, or modified
+  // residues, and fails closed to the full confidence pass whenever required classification metadata is absent or truncated.
+  static const int protOnlyRaw = getenv("AF3_CONF_TOMA_PROT_ONLY") ? atoi(getenv("AF3_CONF_TOMA_PROT_ONLY")) : 1;
+  const bool protOnly = (protOnlyRaw != 0);
+  if (protOnly) {
+    if (!isLig || !isDna || !isRna || !isMod) return n;
+    for (int i = 0; i < n; ++i) {
+      if (!(hSeq[i] > 0.f)) continue;
+      if (isLig[i] || isDna[i] || isRna[i] || isMod[i]) return n;
+    }
+  }
   auto stdProt = [&](int i) -> bool {
-    if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) return false;
-    return !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
+    if (!(hSeq[i] > 0.f)) return false;
+    if (!isLig || !isDna || !isRna || !isMod) return false;
+    return !isLig[i] && !isDna[i] && !isRna[i] && !isMod[i];
   };
   for (int i = 0; i < n;) {
     int len = 1;
@@ -1135,7 +1163,8 @@ inline int confTomaPlan(int n) {
     p.gs.push_back(i); p.gl.push_back(len); i += len;
   }
   const int nm = (int)p.gs.size();
-  if (nm >= 16 && nm < n) p.nm = nm;
+  const int minNm = std::max(FUSED_WIDE_MIN_TOKENS, h90TriMin());
+  if (nm >= minNm && nm < n) p.nm = nm;
   return p.nm;
 }
 
@@ -1241,8 +1270,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // fable #1222 (AF3_CONF_TOMA=g): the blocks below run on merged tokens (nB of them); see the kernels above
   int nB = n; float* pairB = pair; float* singleB = single; const float* pairMaskB = pairMask; const float* seqMaskB = seqMask;
   int *ctGs = nullptr, *ctGl = nullptr, *ctT2m = nullptr; float *ctPm0 = nullptr, *ctSm0 = nullptr;
+  float *ctMwSqrt = nullptr, *ctMwLog2 = nullptr, *ctMwLn = nullptr;
+  const bool confMultWEnv = confTomaMultWEnv();
   if (!reembed && p16 && C == 128 && confTomaPlan(n) != n) {
-    const int g = confTomaGroupFor(n);
+    const int g = confTomaGroup();
     const std::vector<int>& hGs = CONF_TOMA_PLAN.gs; const std::vector<int>& hGl = CONF_TOMA_PLAN.gl; const std::vector<int>& hT2m = CONF_TOMA_PLAN.t2m;
     const int nm = CONF_TOMA_PLAN.nm;
     {
@@ -1260,13 +1291,20 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       ctSm0 = scratchNamed<float>("conf.toma.single0", (size_t)nm * Cs);
       float* ctSeq = scratchNamed<float>("conf.toma.seq", nm);
       float* ctPmask = scratchNamed<float>("conf.toma.pmask", pm);
+      if (confMultWEnv) {
+        ctMwSqrt = scratchNamed<float>("conf.toma.mwsqrt", nm);
+        ctMwLog2 = scratchNamed<float>("conf.toma.mwlog2", nm);
+        ctMwLn   = scratchNamed<float>("conf.toma.mwln", nm);
+        tomaBuildMultWeightsLiveK<<<blocks(nm), 256, 0, STREAM>>>(ctGs, ctGl, seqMask, ctMwSqrt, ctMwLog2, ctMwLn, nm);
+      }
       WITH_P16(confTomaPoolPairK<PT><<<blocks(pm * 16), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(pair), reinterpret_cast<PT*>(ctPm),
         reinterpret_cast<PT*>(ctPm0), ctGs, ctGl, n, nm));
       confTomaPoolSingleK<<<blocks((size_t)nm * Cs), 256, 0, STREAM>>>(single, ctSm, ctSm0, ctGs, ctGl, nm, Cs);
       confTomaMaskK<<<blocks(pm), 256, 0, STREAM>>>(seqMask, pairMask, ctSeq, ctPmask, ctGs, ctGl, n, nm);
       geomEnter(nm);
-      static LF_TLS bool said = false;
-      if (!said && getenv("AF3_CONF_TOMA_SAY")) { fprintf(stderr, "conf toma: %d tokens -> %d groups (g %d)\n", n, nm, g); said = true; }
+      if (capT == cudaStreamCaptureStatusNone && getenv("AF3_CONF_TOMA_SAY") && atoi(getenv("AF3_CONF_TOMA_SAY")) != 0) {
+        fprintf(stderr, "conf toma: %d tokens -> %d groups (g %d multw %d)\n", n, nm, g, (int)confMultWEnv);
+      }
       nB = nm; pairB = ctPm; singleB = ctSm; pairMaskB = ctPmask; seqMaskB = ctSeq;
     }
   }
@@ -1285,11 +1323,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   static const bool stForkOff = (getenv("AF3_ST_FORK") && !atoi(getenv("AF3_ST_FORK"))) || (getenv("AF3_ST_EAGER") && !atoi(getenv("AF3_ST_EAGER")));
   // (ChatGPT 15:52: ST_EAGER_LOOP has no approximation check, so level 2 is asked here - the fork changes the head's rounding
   // (LNH-fused logits), pLDDT up to .02 - and the trunk's own fork conditions: p16, more than one block, a pair not short)
+  // Disable forked single-track overlap when multiplicity weights are active (second-stream / LNH fusion is not wired for TOMA_MULT_*).
   const bool cfFork = CONF_HALF && p16 && nb > 1 && ST_EAGER_LOOP && lfmath::allowApprox2() && hopperKernels() && mg::WORLD == 1 &&
-                      !STAGES && !shortPair((size_t)nB * nB, C) && !stForkOff && (cfEnv >= 0 ? cfEnv != 0 : nB >= 961);
+                      !STAGES && !shortPair((size_t)nB * nB, C) && !stForkOff && !ctMwSqrt && (cfEnv >= 0 ? cfEnv != 0 : nB >= 961);
   // (v3, Gemini SXM 16:38: the following job's diffusion paid +2.4 ms at 600 (4/4) and the job total +0.6 ms at 200, while 1,000 /
   // 1,400 won -1.6 / -4.5 ms with clean diffusion: forked by default from 961 tokens; AF3_CONF_ST_FORK=1 forces it at any length)
-  struct ForkScope { bool was; explicit ForkScope(bool on) : was(ST_FORK) { if (on) ST_FORK = true; } ~ForkScope() { ST_FORK = was; } } forkScope(cfFork);
+  struct ForkScope { bool was; explicit ForkScope(bool on, bool forceOff) : was(ST_FORK) { if (forceOff) ST_FORK = false; else if (on) ST_FORK = true; } ~ForkScope() { ST_FORK = was; } } forkScope(cfFork, ctMwSqrt != nullptr);
+  TomaMultScope confMultScope(ctMwSqrt, ctMwLog2, ctMwLn);
   for (int k = 0; k < nb; ++k) {
     LastScope last(guard && k + 1 == nb);
     const std::string nextB = (k + 1 < nb) ? (P + ".blocks." + std::to_string(k + 1)) : std::string();
@@ -1305,9 +1345,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   if (nB != n) {     // (fable #1222: the blocks' change back onto the full-resolution planes; AF3_CONF_TOMA_ALPHA=0 = a CONTROL that drops it, never a setting)
     static const float ctAlpha = getenv("AF3_CONF_TOMA_ALPHA") ? (float)atof(getenv("AF3_CONF_TOMA_ALPHA")) : 1.f;
+    const int* unpoolGl = confMultWEnv ? ctGl : nullptr;
     WITH_P16(confTomaUnpoolPairK<PT><<<blocks(pairs * 16), 256, 0, STREAM>>>(reinterpret_cast<PT*>(pair), reinterpret_cast<const PT*>(pairB),
-      reinterpret_cast<const PT*>(ctPm0), ctT2m, n, nB, ctAlpha));
-    confTomaUnpoolSingleK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, singleB, ctSm0, ctT2m, n, Cs, ctAlpha);
+      reinterpret_cast<const PT*>(ctPm0), ctT2m, unpoolGl, n, nB, ctAlpha));
+    confTomaUnpoolSingleK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, singleB, ctSm0, ctT2m, unpoolGl, n, Cs, ctAlpha);
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together

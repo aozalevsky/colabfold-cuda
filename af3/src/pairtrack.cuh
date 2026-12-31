@@ -828,6 +828,11 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
   static LF_TLS int major = ccMajor();
   return major >= 8;
 }
+inline bool tomaWeightedTriReady() {
+  static const bool tin16On = !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+  const bool weightedTriOk = fp8TriHopper() || (!fp8Tensor() && bf16Tensor() && tin16On);
+  return hopperKernels() && weightedTriOk && fitsSmem(wideTriFitsSmem(128));
+}
 
 #include "tricontract.cuh"
 #include "triingemm.cuh"
@@ -1303,6 +1308,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         !(std::is_same_v<T, float>
               ? lever("tri.whole", 3 * cs * HW * 4 + pairs * (size_t)C * 4, { "tri.a", "tri.b", "tri.prod", "tri.norm" })
               : lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }))) {
+      if (TOMA_MULT_SQRT) {
+        fprintf(stderr, "FATAL: triangleBlocked reached with TOMA_MULT_SQRT active (n=%d C=%d pre=%s)\n", n, C, pre.c_str());
+        lfExit(1);
+      }
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
@@ -1499,6 +1508,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
+          if (!in90 && TOMA_MULT_SQRT) {
+            fprintf(stderr, "FATAL: unweighted FP8 triangle fallback reached with TOMA_MULT_SQRT active (n=%d C=%d pre=%s)\n", n, C, pre.c_str());
+            lfExit(1);
+          }
           if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1651,6 +1664,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
       }
+      if (TOMA_MULT_SQRT) {
+        fprintf(stderr, "FATAL: unweighted BF16/generic triangle fallback reached with TOMA_MULT_SQRT active (n=%d C=%d pre=%s)\n", n, C, pre.c_str());
+        lfExit(1);
+      }
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
@@ -1699,6 +1716,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       return;
     }
     if (HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
+      if (TOMA_MULT_SQRT) {
+        fprintf(stderr, "FATAL: unweighted BF16/generic triangle fallback reached with TOMA_MULT_SQRT active (n=%d C=%d pre=%s)\n", n, C, pre.c_str());
+        lfExit(1);
+      }
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
       // range is what overflowed), AF3's own activation precision
@@ -1715,6 +1736,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         triOut128(pb, pre, t2, into(pair), n, np, cs);
       return;
     }
+  }
+  if (TOMA_MULT_SQRT) {
+    fprintf(stderr, "FATAL: unweighted triGateK fallback reached with TOMA_MULT_SQRT active (n=%d C=%d pre=%s)\n", n, C, pre.c_str());
+    lfExit(1);
   }
   size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * HW));
   {   // (as the transition's; on the float path the ask also counts the centring's row chunks that follow it - centred, t1,

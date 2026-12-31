@@ -5544,25 +5544,6 @@ __global__ void trunkTomaMaskK(const float* __restrict__ seqMask, const float* _
   pairM[idx] = v;
   if (b == 0) { float s = 0.f; for (int d = 0; d < gl[a]; ++d) s = fmaxf(s, seqMask[gs[a] + d]); seqM[a] = s; }
 }
-__global__ void trunkTomaBuildMultWeightsLiveK(const int* __restrict__ gs, const int* __restrict__ gl,
-                                               const float* __restrict__ seqMask, float* __restrict__ multSqrt,
-                                               float* __restrict__ multLog2, float* __restrict__ multLn, int nm) {
-  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-  if (k >= nm) return;
-  int valid = 0;
-  if (seqMask) {
-    const int s0 = gs[k], len = gl[k];
-    for (int d = 0; d < len; ++d) if (seqMask[s0 + d] > 0.f) ++valid;
-  } else {
-    valid = gl[k];
-  }
-  if (valid <= 0) {
-    multSqrt[k] = 0.f; multLog2[k] = 0.f; multLn[k] = 0.f;
-  } else {
-    const float g = (float)valid;
-    multSqrt[k] = sqrtf(g); multLog2[k] = log2f(g); multLn[k] = logf(g);
-  }
-}
 // Pass-0 exact adjacent pooling error (1D polymer ToMe sensitivity): grid=n, block=128.
 // Computes per-edge ||z[i,:] - z[i+1,:]||_F^2 + ||z[:,i] - z[:,i+1]||_F^2 (normalized by live n) and ||s[i] - s[i+1]||_2^2 / Cs.
 template <class PT>
@@ -5865,7 +5846,9 @@ inline void prepareTrunkTomaPlan(const Trunk& t, const std::vector<float>* chain
   const int ttPasses = trunkTomaPassesEnv();
   if (ttPasses <= 0) { p.reason = "off"; return; }
   if (!hopperKernels() || mg::WORLD != 1 || !t.p16 || t.C != 128 || !t.pair || TIGHT_STACK ||
-      shortPair((size_t)n * n, t.C) || !M.has("batch.asymId") || M.len("batch.asymId") < (size_t)n) {
+      shortPair((size_t)n * n, t.C) || !M.has("batch.asymId") || M.len("batch.asymId") < (size_t)n ||
+      M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.triangleMulDivideByLength") ||
+      !tomaWeightedTriReady()) {
     p.reason = "unsupported"; return;
   }
   static const int minN = getenv("AF3_TRUNK_TOMA_MIN_N") ? atoi(getenv("AF3_TRUNK_TOMA_MIN_N")) : 256;
@@ -7327,7 +7310,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       float* mwSqrt = scratchNamed<float>("tt.mw.sqrt", nm);
       float* mwLog2 = scratchNamed<float>("tt.mw.log2", nm);
       float* mwLn   = scratchNamed<float>("tt.mw.ln", nm);
-      trunkTomaBuildMultWeightsLiveK<<<blocks(nm), 256, 0, STREAM>>>(ttCur.d_gs, ttCur.d_gl, ttOrigSeqMask, mwSqrt, mwLog2, mwLn, nm);
+      tomaBuildMultWeightsLiveK<<<blocks(nm), 256, 0, STREAM>>>(ttCur.d_gs, ttCur.d_gl, ttOrigSeqMask, mwSqrt, mwLog2, mwLn, nm);
       TOMA_MULT_SQRT = mwSqrt; TOMA_MULT_LOG2 = mwLog2; TOMA_MULT_LN = mwLn;
     } else {
       TOMA_MULT_SQRT = nullptr; TOMA_MULT_LOG2 = nullptr; TOMA_MULT_LN = nullptr;
