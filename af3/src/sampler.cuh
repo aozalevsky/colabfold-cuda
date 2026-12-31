@@ -14,6 +14,7 @@
 #include "../../cpp/af3/src/rigid.cuh"
 #include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi
 #include "frames.cuh"
+#include "cwmvu_inproc.h"
 #include <random>
 #include <condition_variable>
 #include <deque>
@@ -60,6 +61,50 @@ inline uint64_t sampleSeed(uint64_t seed, int k) { return seed + ((uint64_t)k <<
 __global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float scale, size_t total) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < total) x[i] = scale * gaussian(seeds[i / n3], 0, i % n3);
+}
+__global__ void initialNoiseWithAnchorK(float* x, const float* anchor, size_t n3, const uint64_t* seeds, float scale, size_t total) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < total) x[i] = anchor[i] + scale * gaussian(seeds[i / n3], 0, i % n3);
+}
+__global__ void __launch_bounds__(256) transformAnchorK(
+    float* __restrict__ anchor, const float* __restrict__ mask,
+    const float* __restrict__ c, const float* __restrict__ rot, size_t atoms) {
+  const size_t k = blockIdx.y;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= atoms || __ldg(mask + i) == 0.f) return;
+  float* as = anchor + k * atoms * 3;
+  const float* r = rot + k * 12;
+  const float c0 = __ldg(c + k * 3), c1 = __ldg(c + k * 3 + 1), c2 = __ldg(c + k * 3 + 2);
+  const float p0 = as[i * 3] - c0, p1 = as[i * 3 + 1] - c1, p2 = as[i * 3 + 2] - c2;
+  as[i * 3 + 0] = p0 * __ldg(r)     + p1 * __ldg(r + 3) + p2 * __ldg(r + 6) + __ldg(r + 9);
+  as[i * 3 + 1] = p0 * __ldg(r + 1) + p1 * __ldg(r + 4) + p2 * __ldg(r + 7) + __ldg(r + 10);
+  as[i * 3 + 2] = p0 * __ldg(r + 2) + p1 * __ldg(r + 5) + p2 * __ldg(r + 8) + __ldg(r + 11);
+}
+__global__ void __launch_bounds__(256) beadReanchorK(
+    float* __restrict__ x, const float* __restrict__ anchor,
+    const float* __restrict__ mask, const float* __restrict__ atomSigma,
+    const uint64_t* __restrict__ seeds, uint32_t step,
+    float nextLevel, float alpha, size_t atoms) {
+  const size_t k = blockIdx.y;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= atoms || __ldg(mask + i) == 0.f) return;
+  if (nextLevel <= __ldg(atomSigma + i)) return;
+  float* xs = x + k * atoms * 3;
+  const float* as = anchor + k * atoms * 3;
+  const uint64_t seed = __ldg(seeds + k);
+  const uint32_t tag = step + 100000u;
+  if (alpha >= 0.999f) {
+    xs[i * 3 + 0] = as[i * 3 + 0] + nextLevel * gaussian(seed, tag, i * 3 + 0);
+    xs[i * 3 + 1] = as[i * 3 + 1] + nextLevel * gaussian(seed, tag, i * 3 + 1);
+    xs[i * 3 + 2] = as[i * 3 + 2] + nextLevel * gaussian(seed, tag, i * 3 + 2);
+  } else {
+    // Variance-preserving heuristic blend (exact if Var(x_free) == nextLevel^2; approximate under Euler/churn).
+    const float om = 1.f - alpha;
+    const float sNoise = nextLevel * sqrtf(fmaxf(0.f, 1.f - om * om));
+    xs[i * 3 + 0] = om * xs[i * 3 + 0] + alpha * as[i * 3 + 0] + sNoise * gaussian(seed, tag, i * 3 + 0);
+    xs[i * 3 + 1] = om * xs[i * 3 + 1] + alpha * as[i * 3 + 1] + sNoise * gaussian(seed, tag, i * 3 + 1);
+    xs[i * 3 + 2] = om * xs[i * 3 + 2] + alpha * as[i * 3 + 2] + sNoise * gaussian(seed, tag, i * 3 + 2);
+  }
 }
 // one block of 1024 a sample (256 left a 1044-token fold's 25k atoms at 85 us a step), a fixed
 // reduction order so the centre is the same every run
@@ -878,6 +923,8 @@ struct DiffusionOptions {
   // --motif-until=<A>: only while the step's noise level is above A, so the last steps are the model's own
   std::string motifFile; double motifUntil = 0;
   std::vector<int> motifSlots; std::vector<float> motifXyz;
+  const cwmvu::Plan* cwmvuPlan = nullptr;
+  std::vector<int> cwmvuCandIdx;
 };
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
@@ -1043,7 +1090,31 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
-  initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
+  const bool hasCwmvu = opt.cwmvuPlan && opt.cwmvuPlan->active;
+  if (hasCwmvu && (size_t)opt.cwmvuPlan->nAtoms != atoms) {
+    fprintf(stderr, "CWMVU error: plan.nAtoms (%d) != sampler atoms (%zu)\n", opt.cwmvuPlan->nAtoms, atoms);
+    lfExit(1);
+  }
+  const bool cwmvuBeadReanchor = hasCwmvu && opt.cwmvuPlan->mode == 2;
+  float* dCwmvuAnc = nullptr;
+  float* dCwmvuSig = nullptr;
+  if (hasCwmvu) {
+    dCwmvuAnc = scratch<float>("sample.cwmvuAnc", all3);
+    for (int s = 0; s < ns; ++s) {
+      const int rawIdx = (!opt.cwmvuCandIdx.empty() && s < (int)opt.cwmvuCandIdx.size()) ? opt.cwmvuCandIdx[s] : s;
+      const int ci = ((rawIdx % opt.cwmvuPlan->nCands) + opt.cwmvuPlan->nCands) % opt.cwmvuPlan->nCands;
+      CK(cudaMemcpyAsync(dCwmvuAnc + (size_t)s * n3,
+                         opt.cwmvuPlan->initAtomXyz.data() + (size_t)ci * n3,
+                         n3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    }
+    initialNoiseWithAnchorK<<<blocks(all3), 256, 0, STREAM>>>(dX, dCwmvuAnc, n3, dSeeds, (float)levels[0], all3);
+    if (cwmvuBeadReanchor) {
+      dCwmvuSig = scratch<float>("sample.cwmvuSig", atoms);
+      CK(cudaMemcpyAsync(dCwmvuSig, opt.cwmvuPlan->atomSigma.data(), atoms * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    }
+  } else {
+    initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
+  }
   float* dRot = scratch<float>("sample.rot", rot.size());
   CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dMask = scratch<float>("sample.mask", atoms);
@@ -1051,9 +1122,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
   float* dPrev = opt.multistep ? scratch<float>("sample.prev", all3) : nullptr;
   if (dPrev) CK(cudaMemsetAsync(dPrev, 0, all3 * 4, STREAM));
+  auto gammaForStep = [&](int s) -> double {
+    if (!hasCwmvu || gamma0 == 0.0) return gamma0; // --no-churn (gamma0==0) is ALWAYS respected!
+    if (s == 0 && opt.cwmvuPlan->noStep0Churn) return 0.0;
+    const double prev = levels[s];
+    const double gHi = (opt.cwmvuPlan->effGammaHi >= 0.0f) ? (double)opt.cwmvuPlan->effGammaHi : gamma0;
+    const double gLo = (opt.cwmvuPlan->effGammaLo >= 0.0f) ? (double)opt.cwmvuPlan->effGammaLo : gHi;
+    return (prev >= (double)opt.cwmvuPlan->gammaCut) ? gHi : gLo;
+  };
   for (int s = 0; s < steps; ++s) {
     double previous = levels[s], level = levels[s + 1];
-    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
+    const double gS = gammaForStep(s);
+    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gS : 0)));
   }
   // (#405 / #1114: fine-sigma phase from the first step ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
@@ -1268,6 +1348,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if CUDART_VERSION >= 12040
   static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
   const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+                        !cwmvuBeadReanchor &&
                         !realign && !opt.multistep && steps >= 2 && monoLate;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
@@ -1375,7 +1456,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     std::vector<StepScalar> stepTab(steps);
     for (int step = 1; step <= steps; ++step) {
       double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
-      double injected = (level > gammaMin && gamma0 != 0)
+      const double gS = gammaForStep(step - 1);
+      double injected = (level > gammaMin && gS != 0)
           ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
       double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
       stepTab[step - 1] = { (float)injected, (float)coef };
@@ -2031,10 +2113,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     ATOM_TOMA_ACTIVE = isAtomToma(step);
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
+    const double gS = gammaForStep(step - 1);
     // Zero nominal churn stays zero after tHat is rounded to float32.
-    double injected = (level > gammaMin && gamma0 != 0)
+    double injected = (level > gammaMin && gS != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
-    centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
+    if (cwmvuBeadReanchor) {
+      const float* stepRot = dRot + (size_t)(step - 1) * ns * 12;
+      centroidStepK<<<ns, 1024, 0, STREAM>>>(dX, dMask, dC, atoms);
+      transformAnchorK<<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(dCwmvuAnc, dMask, dC, stepRot, atoms);
+      augmentNoiseK<<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(dX, dNoisy, dMask, dC, stepRot, dSeeds, (uint32_t)step, (float)injected, atoms);
+    } else {
+      centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
+    }
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     TOMA_ACTIVE = 0;
     TOMA_PHASE = 0;
@@ -2059,6 +2149,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                                           atoms, atoms * ns);
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
+    if (cwmvuBeadReanchor && step < steps) {
+      beadReanchorK<<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(
+          dX, dCwmvuAnc, dMask, dCwmvuSig, dSeeds, (uint32_t)step, (float)level, opt.cwmvuPlan->blendAlpha, atoms);
+    }
   }
   std::vector<float> positions = download(dX, all3);
   dumpTomaTrace(0, 1);

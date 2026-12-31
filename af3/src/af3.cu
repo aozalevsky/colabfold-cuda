@@ -36,6 +36,7 @@ namespace lf { namespace standalone { inline std::atomic<bool> FEATURISED{false}
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "diffusion.cuh"
+#include "cwmvu_inproc.h"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
 #include "scoresfast.cuh"
@@ -845,6 +846,8 @@ static int foldMain(int argc, char** argv) {
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
+  const cwmvu::Config cwmvuCfg = cwmvu::configFromEnv();
+  int reportedSteps = steps;
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
   const float* confPaePin = nullptr;
@@ -1951,6 +1954,71 @@ static int foldMain(int argc, char** argv) {
     // peaked at 21.3 GB with the trunk's 8 GB of it)
     MEM_PHASE = "diffusion";
     if (lookLater) trunklook::releaseScratchOrdered(); else releaseScratch();
+    // In-process CW-MVU runs ONLY after trunk scratch is released (lowest VRAM point) and AFTER
+    // any deferred lookLater trunk overflow check passes. Uses cf-af3's SCRATCH pool and releases
+    // disto./cwmvu. buffers immediately before diffusion preparation allocates anything.
+    cwmvu::Plan cwmvuPlan;
+    double cwmvuMs = 0.0;
+    bool cwCheckedLook = false;
+    if (cwmvuCfg.mode > 0) {
+      const int cwTail = M.has("trunk.dialect.sampler.scheduleTail") ? (int)M.meta("trunk.dialect.sampler.scheduleTail") : 0;
+      const bool cwMetaOk = M.has("trunk.distogram.bins") && M.has("batch.dense") &&
+                            M.has("batch.asymId") && M.has("batch.predDenseAtomMask") &&
+                            (M.has("batch.displayAtomNameChars") || M.has("batch.refAtomNameChars"));
+      const int cwBins = cwMetaOk ? (int)M.meta("trunk.distogram.bins") : 0;
+      const bool cwDialectOk = !M.flag("trunk.dialect.chaiSampler") && !M.flag("trunk.dialect.realignSampler") &&
+                               cwTail == 0 && !structural && cwBins == 64;
+      const bool cwFeatOk = mg::WORLD == 1 && !sharded(t) && t.pair != nullptr &&
+                            diffusion.motifFile.empty() && !diffusion.multistep && t.n >= 8;
+      if (cwMetaOk && cwDialectOk && cwFeatOk) {
+        const int* cwLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+        const int* cwDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+        const int* cwRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+        bool cwHasNa = false;
+        if (cwDna) for (int ti = 0; ti < t.n; ++ti) if (cwDna[ti]) { cwHasNa = true; break; }
+        if (!cwHasNa && cwRna) for (int ti = 0; ti < t.n; ++ti) if (cwRna[ti]) { cwHasNa = true; break; }
+        int cwNonLig = t.n;
+        if (cwLig) { cwNonLig = 0; for (int ti = 0; ti < t.n; ++ti) if (!cwLig[ti]) ++cwNonLig; }
+        const size_t cwReqB = (!cwHasNa && cwNonLig >= 4) ? cwmvu::estimateRequiredBytes(t.n, cwBins, cwmvuCfg.restarts) : 0;
+        if (cwReqB > 0 && roomFor(cwReqB)) {
+          if (lookLater) {
+            unsigned pvV = 0u, nfV = 0u; trunklook::read(pvV, nfV); f1 = clock(); cwCheckedLook = true;
+            if (lookPv && trunklook::pvHit(pvV)) {
+              CK(cudaDeviceSynchronize()); releaseScratch();
+              const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
+              startTrunkRedo("the trunk", smaller ? 1 : 2); goto trunkAgain;
+            }
+            if (lookNf && nfV) {
+              CK(cudaDeviceSynchronize()); releaseScratch();
+              fprintf(stderr, "warning: seed %llu: the pair left f16's range; running the trunk again with an f32 pair\n", (unsigned long long)seedGroups[gi][0]);
+              trunkThrownMs += ms(f0, clock()); ++pvRedone;
+              zWide = true; fl90::PV_HACC_OFF = true;
+              if (!pvRedo && !groupHold) trunkRedo = 2;
+              lfmath::TRUNK_COARSE = false; goto trunkAgain;
+            }
+          } else {
+            CK(cudaStreamSynchronize(STREAM));
+          }
+          auto cw0 = clock();
+          const int cwDense = (int)M.meta("batch.dense");
+          float* cwLogits = scratch<float>("disto.logits", (size_t)t.n * t.n * cwBins);
+          distogram(t, cwLogits);
+          const int* cwNames = M.i(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
+          const int* cwAsym = M.i("batch.asymId");
+          const float* cwMask = M.f("batch.predDenseAtomMask");
+          auto cwAlloc = [](const char* nm, size_t bytes, void*) -> void* {
+            return (void*)scratch<uint8_t>(nm, bytes);
+          };
+          cwmvu::buildPlanFromDistogram(cwLogits, t.n, cwBins, cwDense, cwAsym, cwNames, cwMask,
+                                        cwLig, cwDna, cwRna, seedGroups[gi][0], cwmvuCfg, cwmvuPlan, STREAM,
+                                        cwAlloc, nullptr);
+          releaseScratch({ "disto.", "cwmvu." });
+          cudaError_t cwErr = cudaPeekAtLastError();
+          if (cwErr != cudaSuccess) CK(cwErr);
+          cwmvuMs = ms(cw0, clock());
+        }
+      }
+    }
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -2049,11 +2117,12 @@ static int foldMain(int argc, char** argv) {
       const size_t most = fives ? 5 : std::max<size_t>(samples, 10);
       for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples && first.size() < most; ++k) first.push_back(sampleSeed(s, k));
       if (fives && first.size() == 4) first.push_back(first.back());   // (#750: the run loop's first batch, its copy included)
-      if (!M.flag("trunk.dialect.chaiSampler")) sampleFramesAhead(steps, first);
+      const int effStepsAhead = cwmvuPlan.active ? cwmvuPlan.steps : steps;
+      if (!M.flag("trunk.dialect.chaiSampler")) sampleFramesAhead(effStepsAhead, first);
     }
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
-    if (lookLater) {   // (the trunk's two looks, copied behind it at its end, read here - the preparation queued meanwhile)
+    if (lookLater && !cwCheckedLook) {   // (the trunk's two looks, copied behind it at its end, read here - the preparation queued meanwhile)
       unsigned pvV = 0u, nfV = 0u; trunklook::read(pvV, nfV); f1 = clock();
       if (lookPv && trunklook::pvHit(pvV)) {
         CK(cudaDeviceSynchronize()); releaseScratch();   // (the preparation's buffers too: it is made again after the trunk)
@@ -2136,9 +2205,10 @@ static int foldMain(int argc, char** argv) {
     NS = (int)cn;
     std::vector<uint64_t> seeds;
     for (size_t k = 0; k < cn; ++k) seeds.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
+    const int effSteps = cwmvuPlan.active ? cwmvuPlan.steps : steps;
     if (!framesDir.empty() && c0 == 0 && gi == 0 && !pvRedo) {          // (the first seed's first batch's first sample)
-      TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
-      frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
+      TAP().reserve(FrameStreamer::planned(effSteps), mask.size() * 3 * 4);
+      frames.start(framesDir, mask.size() * 3, effSteps, structural ? M.i("structural.residueAtomGather") : nullptr);
     }
     // several GPUs with the diffusion whole on every rank and several samples a batch: the samples DEALT, sample k on
     // rank k % N (each its own seed, so the same walk as in the batch), the coordinates gathered after - every rank
@@ -2150,8 +2220,21 @@ static int foldMain(int argc, char** argv) {
     const bool pad5 = fives && !dealt && cn == 4 && lever("diff.fives", (size_t)8192 * nD * dense);
     if (pad5) mySeeds.push_back(mySeeds.back());
     NS = (int)mySeeds.size();
+    if (c0 == 0 && cwmvuMs > 0.0) diffMs += cwmvuMs;
+    if (cwmvuPlan.active && c0 == 0) reportedSteps = cwmvuPlan.steps;
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
+    if (cwmvuPlan.active) {
+      dopt.cwmvuPlan = &cwmvuPlan;
+      dopt.cwmvuCandIdx.clear();
+      for (size_t k = 0; k < cn; ++k) if (!dealt || (int)(k % mg::WORLD) == mg::RANK) dopt.cwmvuCandIdx.push_back((int)(c0 + k));
+      if (pad5 && !dopt.cwmvuCandIdx.empty()) dopt.cwmvuCandIdx.push_back(dopt.cwmvuCandIdx.back());
+      if (cwmvuPlan.splitAt > 0.0 && cwmvuPlan.splitAbove > 0 && cwmvuPlan.splitAbove < cwmvuPlan.steps) {
+        dopt.geometric = true;
+        dopt.splitAt = cwmvuPlan.splitAt;
+        dopt.splitAbove = cwmvuPlan.splitAbove;
+      }
+    }
     if (!dopt.motifFile.empty()) {
       if (structural) { fprintf(stderr, "--motif: not on a model with structural tokens\n"); return 1; }
       std::ifstream mf(dopt.motifFile);
@@ -2182,9 +2265,12 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+    const double savedSigmaMax = SAMPLER_SIGMA_MAX;
+    if (cwmvuPlan.active) SAMPLER_SIGMA_MAX = cwmvuPlan.sigmaMax;
+    std::vector<float> xs = NS ? sample(effSteps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+    SAMPLER_SIGMA_MAX = savedSigmaMax;
     if (pad5) {                                // (#750: the copy goes; nothing below sees a fifth sample)
       const size_t per = mask.size() * 3;
       if (xs.size() != 5 * per) { fprintf(stderr, "#750: the sampler returned %zu values for five samples of %zu\n", xs.size(), per); return 1; }
@@ -2928,7 +3014,7 @@ static int foldMain(int argc, char** argv) {
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
-           trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
+           trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, reportedSteps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
