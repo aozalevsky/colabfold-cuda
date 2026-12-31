@@ -847,7 +847,7 @@ static int foldMain(int argc, char** argv) {
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   const cwmvu::Config cwmvuCfg = cwmvu::configFromEnv();
-  int reportedSteps = steps;
+  std::vector<int> groupSteps(G, steps);
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
   const float* confPaePin = nullptr;
@@ -2221,7 +2221,7 @@ static int foldMain(int argc, char** argv) {
     if (pad5) mySeeds.push_back(mySeeds.back());
     NS = (int)mySeeds.size();
     if (c0 == 0 && cwmvuMs > 0.0) diffMs += cwmvuMs;
-    if (cwmvuPlan.active && c0 == 0) reportedSteps = cwmvuPlan.steps;
+    if (c0 == 0) groupSteps[gi] = effSteps;
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
     if (cwmvuPlan.active) {
@@ -3013,8 +3013,21 @@ static int foldMain(int argc, char** argv) {
       char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
-    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
-           trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, reportedSteps, samples,
+    std::string stepsStr;
+    bool sameSteps = true;
+    for (int st : groupSteps) if (st != groupSteps[0]) { sameSteps = false; break; }
+    if (sameSteps) {
+      stepsStr = std::to_string(groupSteps.empty() ? steps : groupSteps[0]) + " steps";
+    } else {
+      stepsStr = "steps=[";
+      for (size_t i = 0; i < groupSteps.size(); ++i) {
+        if (i) stepsStr += ",";
+        stepsStr += std::to_string(groupSteps[i]);
+      }
+      stepsStr += "]";
+    }
+    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%s x %d%s), confidence %.1f ms, total %.1f ms%s\n",
+           trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, stepsStr.c_str(), samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
