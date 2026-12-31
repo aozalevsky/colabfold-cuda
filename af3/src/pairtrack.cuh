@@ -1402,6 +1402,9 @@ inline const float* plan(int np, size_t cs, int C, const float* lnS, const float
 #endif
 #include "triingemm.cuh"
 #include "widei8_80.cuh"
+#ifndef LF_UP_PAGE_SM89
+#define LF_UP_PAGE_SM89 0
+#endif
 namespace widegemm80 {
 // Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
 inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
@@ -1479,10 +1482,30 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
       continue;
     }
 #endif
-    if (C == 320)      launchTransUpChunk<320>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else if (C == 384) launchTransUpChunk<384>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else if (C == 448) launchTransUpChunk<448>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else               launchTransUpChunk<512>(xRow, sc, of, Wg, xLn, gated, r, I);
+#if LF_UP_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_WIDE_H16_SM89
+    // Opt-in for 142-SM Ada (Mol-1): normalise and widen 142 x 128 rows at a time, each page into the first 142 row
+    // tiles of xLn, instead of the whole chunk at once: the widening reads a page right after it is written. Both
+    // kernels treat rows independently and every page starts on a 128-row tile, so the output bytes do not change.
+    // The last page takes the remainder (0.5 to 1.5 pages). The down projection below still runs once per chunk.
+    constexpr size_t page = 142 * 128;
+    if (ccOf() == 89 && gemm16Sms() == 142 && (C == 320 || C == 448) && r >= 2 * page) {
+      for (size_t i = 0; i < r;) {
+        const size_t count = r - i < page + page / 2 ? r - i : page;
+        const float* xp = pairRow(xRow, i, C);
+        P16* gp = gated + i * (size_t)I;
+        if (C == 320) { launchTransUpChunk<320>(xp, sc, of, Wg, xLn, gp, count, I); }
+        else { launchTransUpChunk<448>(xp, sc, of, Wg, xLn, gp, count, I); }
+        i += count;
+      }
+    } else {
+#endif
+      if (C == 320)      { launchTransUpChunk<320>(xRow, sc, of, Wg, xLn, gated, r, I); }
+      else if (C == 384) { launchTransUpChunk<384>(xRow, sc, of, Wg, xLn, gated, r, I); }
+      else if (C == 448) { launchTransUpChunk<448>(xRow, sc, of, Wg, xLn, gated, r, I); }
+      else               { launchTransUpChunk<512>(xRow, sc, of, Wg, xLn, gated, r, I); }
+#if LF_UP_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_WIDE_H16_SM89
+    }
+#endif
     linear<P16, P16>(gated, reinterpret_cast<P16*>(pairRow(dst, r0, C)), r, I, C, pre + ".transition2", false, 1.f);
   }
   return true;
