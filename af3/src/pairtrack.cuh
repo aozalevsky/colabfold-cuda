@@ -6750,7 +6750,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             outFused80 = pairfuse80::runGoutGin(gathered, Wh(pre + ".outputProjection"), outBias, pair, qkvgOut, bias, n, heads, stride);
           else if (!outFused80 && tr && C == 128 && Wd == 128 && pairfuse80::FUSE_TRANS.want) {
             const int cc = ccOf();
-            if (LF_TRANS_HEADS && LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 &&
+            // A single chunk lets the selected I8 kernel decline the epilogue
+            // without leaving a partially populated logit buffer.
+            const bool adaHeads = LF_I8_M128_HEADS_SM89 && LF_TRANS_HEADS_SM89 && cc == 89 &&
+                                  whole && gemm16Sms() == 142 && !pairfuse80::FUSE_TRANS.keep16 &&
+                                  pairfuse80_i8::enabled();
+            if (LF_TRANS_HEADS && ((LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89) || adaHeads) &&
                 pairfuse80::FUSE_TRANS.doneRows == 0 && !pairfuse80::FUSE_TRANS.hOut &&
                 TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made && pairfuse80::canRunGoutTrans()) {
               TRANS_HEADS.arm();

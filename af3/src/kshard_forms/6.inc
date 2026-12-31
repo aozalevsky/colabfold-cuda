@@ -263,6 +263,9 @@ template __global__ void pairRowsToK<float, __half>(float const*, unsigned long,
 template __global__ void pairRowsToK<float, float>(float const*, unsigned long, float*, unsigned long);
 template __global__ void pairfuse80_i8::goutTrans80I8K<0>(__half const*, unsigned char const*, float const*, float*, float const*, float const*, unsigned char const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80_i8::goutTrans80I8M128K<0>(__half const*, unsigned char const*, float const*, float*, float const*, float const*, unsigned char const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
+#if LF_I8_M128_HEADS_SM89
+template __global__ void pairfuse80_i8::goutTrans80I8M128K<16>(__half const*, unsigned char const*, float const*, float*, float const*, float const*, unsigned char const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
+#endif
 template __global__ void pairfuse80_i8::packWoutI8K<false>(__half const*, unsigned char*);
 template __global__ void pairfuse80_i8::packWqkvgWbRawI8K<false>(__half const*, __half const*, __half const*, __half const*, __half const*, int, unsigned char*);
 template __global__ void pairfuse80_i8::packWtInRawI8K<false>(__half const*, __half const*, __half const*, unsigned char*);

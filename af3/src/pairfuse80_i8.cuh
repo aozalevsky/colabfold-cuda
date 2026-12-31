@@ -53,6 +53,9 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_SM89
 #define LF_PAIRFUSE80_I8_SM89 1
 #endif
+#ifndef LF_I8_M128_HEADS_SM89
+#define LF_I8_M128_HEADS_SM89 0
+#endif
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128_SM89
 #define LF_PAIRFUSE80_I8_TRANS_M128_SM89 1
 #endif
@@ -2936,6 +2939,7 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && LF_PAIRFUSE80_I8_TRANS_M128_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8M128K supports NH=0 or NH=16");
   constexpr bool match64 = __CUDA_ARCH__ == 890;
+  constexpr bool adaHeads = LF_I8_M128_HEADS_SM89 && match64 && NH == 16;
   constexpr float qMax = match64 ? 126.999f : 126.99f;
   auto quantScale = [&](float mx) {
     if constexpr (match64) return qMax * pf8_rcp(mx);
@@ -3126,16 +3130,17 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     }
     __syncthreads();
     if (fix) {
-      pf8_fixupTransWarp<NH>(Zmid, lnScale, lnOffset, W1Raw, W2Raw,
+      // A repaired tile still needs the regular tensor-core head projection.
+      pf8_fixupTransWarp<adaHeads ? 0 : NH>(Zmid, lnScale, lnOffset, W1Raw, W2Raw,
                              reinterpret_cast<__nv_bfloat16*>(pair), p0, p1, l0, l1, zWarp, sLane, I,
                              hScale, hOffset, Wh, hOut, n);
     }
-    if (fixedTiles == 3u) return;
+    if (!adaHeads && fixedTiles == 3u) return;
     // Both halves still load weights and participate in every CTA barrier.
     __syncthreads();
   }
 
-  const int chunks = I >> 6;
+  const int chunks = adaHeads && fixedTiles == 3u ? 0 : I >> 6;
   const uint8_t* wTrCur = wTrPack + (size_t)tid * 16u;
   auto issueNextTr = [&](int ringSlot) {
     const uint32_t dst = sb + RING_OFF + (uint32_t)ringSlot * TR_STG_BYTES + (uint32_t)tid * 16u;
@@ -3145,7 +3150,7 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     pf8_cpCommit();
     wTrCur += TR_STG_BYTES;
   };
-  issueNextTr(0);
+  if (!adaHeads || chunks) issueNextTr(0);
   if (chunks * 3 > 1) issueNextTr(1);
 
   float4* accSm = reinterpret_cast<float4*>(smem + ACC_OFF);
@@ -3298,8 +3303,8 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
   size_t eg0, eg1, epIdx[2];
   bool eLive[2];
   const bool writePair = (fixedTiles & (1u << (eTid >> 7))) == 0;
-  eLive[0] = writePair && idxOf(eWarp * 16 + eG, eg0, epIdx[0]);
-  eLive[1] = writePair && idxOf(eWarp * 16 + eG + 8, eg1, epIdx[1]);
+  eLive[0] = (adaHeads || writePair) && idxOf(eWarp * 16 + eG, eg0, epIdx[0]);
+  eLive[1] = (adaHeads || writePair) && idxOf(eWarp * 16 + eG + 8, eg1, epIdx[1]);
 
   constexpr int LDH = 24;
   half* Hs = reinterpret_cast<half*>(smem + 16384u);
@@ -3329,6 +3334,14 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
         continue;
       }
       const uint4 zm = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pair) + epIdx[h] * C + cBase);
+      if constexpr (adaHeads) {
+        if (!writePair) {
+          // fixup committed the final BF16 values before the CTA barrier.
+          zOut[h][nC][0] = zm.x; zOut[h][nC][1] = zm.y;
+          zOut[h][nC][2] = zm.z; zOut[h][nC][3] = zm.w;
+          continue;
+        }
+      }
       const uint32_t zs[4] = { zm.x, zm.y, zm.z, zm.w };
       uint32_t o[4];
 #pragma unroll
@@ -3346,6 +3359,40 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
 
   if constexpr (NH > 0) {
     auto lnStats = [&](int h, float& meanOut, float& invOut) {
+      // lnHeadsK on 100 KiB SMs sums c, c+32, c+64, c+96 first.
+      if constexpr (adaHeads && !(LN_VEC16 && 4 >= LN_VEC_MIN_K)) {
+        auto reduceScalar = [&](float (&u)[8]) {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 2);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 1);
+          float v[4] = { u[0] + u[4], u[1] + u[5], u[2] + u[6], u[3] + u[7] };
+          return (v[0] + v[2]) + (v[1] + v[3]);
+        };
+        float su[8] = {};
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 f = pf8_bf2f(zOut[h][nC][s]);
+            su[2 * s] += f.x; su[2 * s + 1] += f.y;
+          }
+        }
+        const float mn = reduceScalar(su) / 128.f;
+        float qu[8] = {};
+#pragma unroll
+        for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float2 f = pf8_bf2f(zOut[h][nC][s]);
+            const float dx = f.x - mn, dy = f.y - mn;
+            qu[2 * s] += dx * dx; qu[2 * s + 1] += dy * dy;
+          }
+        }
+        meanOut = mn;
+        invOut = rsqrtf(reduceScalar(qu) / 128.f + 1e-5f);
+        return;
+      }
       auto reduceVec4 = [&](const float (&a)[4], const float (&b)[4]) {
         float sa = (a[0] + a[2]) + (a[1] + a[3]);
         float sb_ = (b[0] + b[2]) + (b[1] + b[3]);
@@ -3423,7 +3470,7 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
     const int rl_loc = eTid & 15;
     const size_t rl = (size_t)blockIdx.y * 16 + (unsigned)rl_loc;
     // The head stores have redistributed rows across warps.
-    if (rl < rowsChunk && !(fixedTiles & (1u << (rl_loc >> 3)))) {
+    if (rl < rowsChunk && (adaHeads || !(fixedTiles & (1u << (rl_loc >> 3))))) {
       const size_t iGlob = r0Chunk + rl;
 #pragma unroll
       for (int it = 0; it < 8; ++it) {
@@ -4370,8 +4417,8 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
 inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
                             const float* lnScale, const float* lnOffset, const half* W1, const half* W2,
                             int n, size_t r0Chunk, size_t rowsChunk, int I,
-                            const float* hScale = nullptr, const float* hOffset = nullptr,
-                            const half* Wh = nullptr, float* hOut = nullptr) {
+                            const float* hScale, const float* hOffset,
+                            const half* Wh, float*& hOut) {
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!enabled() || (I & 63) != 0 || !fitsSmem(SMEM_GOUT_TRANS_I8)) return false;
   if (!prepareGoutTrans()) return false;
@@ -4392,8 +4439,8 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   if (m128CardOk && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
       m128PairWavesOk(npTrans) && m128WavesOk((size_t)gx128 * gy128)) {
     const dim3 grid128(gx128, gy128, 1u);
-#if LF_PAIRFUSE80_I8_TRANS_HEADS
-    if (hOut && hScale && hOffset && Wh) {
+#if LF_PAIRFUSE80_I8_TRANS_HEADS || LF_I8_M128_HEADS_SM89
+    if ((LF_PAIRFUSE80_I8_TRANS_HEADS || ccM == 89) && hOut && hScale && hOffset && Wh) {
       goutTrans80I8M128K<16><<<grid128, 256, SMEM_GOUT_TRANS_I8_M128, STREAM>>>(
           gathered, it->second.w0, ob, pair, lnScale, lnOffset, it->second.w1, W1, W2,
           n, r0Chunk, rowsChunk, I, hScale, hOffset, Wh, hOut);
@@ -4402,6 +4449,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
     (void)hScale; (void)hOffset; (void)Wh; (void)hOut;
 #endif
     {
+      hOut = nullptr;
       goutTrans80I8M128K<0><<<grid128, 256, SMEM_GOUT_TRANS_I8_M128, STREAM>>>(
           gathered, it->second.w0, ob, pair, lnScale, lnOffset, it->second.w1, W1, W2,
           n, r0Chunk, rowsChunk, I);
@@ -4420,6 +4468,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   (void)hScale; (void)hOffset; (void)Wh; (void)hOut;
 #endif
   {
+    hOut = nullptr;
     goutTrans80I8K<0><<<grid, 128, SMEM_GOUT_TRANS_I8, STREAM>>>(
         gathered, it->second.w0, ob, pair, lnScale, lnOffset, it->second.w1, W1, W2,
         n, r0Chunk, rowsChunk, I);

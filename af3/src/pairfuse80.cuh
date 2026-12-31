@@ -3430,11 +3430,7 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
                                      FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
                                      FUSE_TRANS.W1, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
                                      FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut)) {
-#if LF_PAIRFUSE80_I8_TRANS_HEADS
-    if (!(FUSE_TRANS.hScale && FUSE_TRANS.hOffset && FUSE_TRANS.Wh)) FUSE_TRANS.hOut = nullptr;
-#else
-    FUSE_TRANS.hOut = nullptr;
-#endif
+    // tryRunGoutTrans clears hOut on a successful launch without logits.
     FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
     return true;
   }
