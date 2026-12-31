@@ -332,7 +332,7 @@ static std::string approxModeTag() {
   if (lfmath::allowSpatt()) s += " --spatt";
   if (lfmath::allowToma()) {
     s += " --toma";
-    if (diffDcEnabled()) s += " [deepcache]";
+    if (diffDcEnabled()) s += " [deepcache-req]";
   }
   return s + ")";
 }

@@ -1561,10 +1561,11 @@ inline LF_TLS int DT_DC_ROLE = 0; // 0=normal, 1=fresh-save, 2=cached-skip
 inline LF_TLS int* DT_DC_SRC_PTR = nullptr;        // [1] device 1-based source step of dt.dcDelta (cleared on job start/end/retry)
 inline LF_TLS const int* DT_DC_STEP_PTR = nullptr; // [1] device 0-based active step index (dLoopState in loopPath, dDcEagerStep in eager)
 inline LF_TLS int* DT_DC_TRACE_BUF = nullptr;      // [steps*3] (abs_step, role, src_step), non-null only when AF3_DIFF_DEEPCACHE_TRACE=1
+inline LF_TLS int* DT_DC_VISIT_BUF = nullptr;      // [steps+1] per-step visit counter (slot 0 = OOB), non-null only when trace=1
 inline LF_TLS int DT_DC_TRACE_MAX = 0;
 
 __global__ void dcTraceNormalK(const int* __restrict__ dStepIdx, int* __restrict__ srcPtr,
-                               int* __restrict__ traceBuf, int maxSteps) {
+                               int* __restrict__ traceBuf, int* __restrict__ visitBuf, int maxSteps) {
   const int absStep = dStepIdx ? (dStepIdx[0] + 1) : 0;
   if (srcPtr) *srcPtr = 0;
   if (traceBuf && absStep >= 1 && absStep <= maxSteps) {
@@ -1572,6 +1573,9 @@ __global__ void dcTraceNormalK(const int* __restrict__ dStepIdx, int* __restrict
     traceBuf[off + 0] = absStep;
     traceBuf[off + 1] = 0;
     traceBuf[off + 2] = 0;
+    if (visitBuf) atomicAdd(&visitBuf[absStep], 1);
+  } else if (visitBuf) {
+    atomicAdd(&visitBuf[0], 1);
   }
 }
 
@@ -1590,7 +1594,8 @@ __global__ void __launch_bounds__(256)
 dcSaveK(const float* __restrict__ act32, const void* __restrict__ act16,
         const TY* __restrict__ y, const TY* __restrict__ gate, int ldg, int period,
         float* __restrict__ dcDeltaBuf, size_t krows, int C, unsigned* __restrict__ ovf, bool forceNan,
-        const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf, int maxSteps) {
+        const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf,
+        int* __restrict__ visitBuf, int maxSteps) {
   const size_t total = krows * (size_t)C;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
@@ -1602,6 +1607,9 @@ dcSaveK(const float* __restrict__ act32, const void* __restrict__ act16,
       traceBuf[off + 0] = absStep;
       traceBuf[off + 1] = 1;
       traceBuf[off + 2] = absStep;
+      if (visitBuf) atomicAdd(&visitBuf[absStep], 1);
+    } else if (visitBuf) {
+      atomicAdd(&visitBuf[0], 1);
     }
   }
   float v = dcLoadAct<ACT_MODE>(act32, act16, idx);
@@ -1623,7 +1631,8 @@ __global__ void __launch_bounds__(256)
 dcRestoreK(float* __restrict__ act32, void* __restrict__ act16,
            const float* __restrict__ dcDeltaBuf, size_t krows, int C,
            bool mirror32, unsigned* __restrict__ ovf, bool forceOvf,
-           const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf, int maxSteps) {
+           const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf,
+           int* __restrict__ visitBuf, int maxSteps) {
   const size_t total = krows * (size_t)C;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
@@ -1636,6 +1645,9 @@ dcRestoreK(float* __restrict__ act32, void* __restrict__ act16,
       traceBuf[off + 0] = absStep;
       traceBuf[off + 1] = 2;
       traceBuf[off + 2] = src;
+      if (visitBuf) atomicAdd(&visitBuf[absStep], 1);
+    } else if (visitBuf) {
+      atomicAdd(&visitBuf[0], 1);
     }
   }
   float v = dcDeltaBuf[idx];
@@ -5392,7 +5404,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   if (dcRole == 0 && DT_DC_TRACE_BUF) {
-    dcTraceNormalK<<<1, 1, 0, STREAM>>>(DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+    dcTraceNormalK<<<1, 1, 0, STREAM>>>(DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
   }
   if (dcRole) {
     if (tok || shardedQ || noResidual || ADA_RAW || DT_QKWIN_WARM || tc.nblocks != 24 || C != 768 || krows <= 0 || tc.pn16 != nullptr || tc.oneBlock) {
@@ -5411,13 +5423,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       const unsigned gr = blocks((size_t)krows * (size_t)C);
       if (DT_ACT_BF16 && DT_ACT_F16)
         dcRestoreK<2><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, dcDeltaBuf, (size_t)krows, C, mirror32, ovf, injOvf,
-                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
       else if (DT_ACT_BF16)
         dcRestoreK<1><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, dcDeltaBuf, (size_t)krows, C, mirror32, ovf, injOvf,
-                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
       else
         dcRestoreK<0><<<gr, 256, 0, STREAM>>>(at(act, C), nullptr, dcDeltaBuf, (size_t)krows, C, true, ovf, injOvf,
-                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
       if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
         DT_LAST_RES = { nullptr, nullptr, 0, n, false, DT_ACT_BF16, DT_ACT_F16 };
       DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
@@ -6482,13 +6494,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const unsigned gr = blocks((size_t)krows * (size_t)C);
     if (DT_ACT_BF16 && DT_ACT_F16)
       dcSaveK<2, T><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
-                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
     else if (DT_ACT_BF16)
       dcSaveK<1, T><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
-                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
     else
       dcSaveK<0, T><<<gr, 256, 0, STREAM>>>(at(act, C), nullptr, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
-                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_VISIT_BUF, DT_DC_TRACE_MAX);
   }
   // the last block's transition residual
   if (krows && !prevFused) {

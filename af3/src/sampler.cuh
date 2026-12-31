@@ -1059,7 +1059,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; DT_DC_ROLE = 0; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr; DT_DC_TRACE_BUF = nullptr; DT_DC_TRACE_MAX = 0; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; DT_DC_ROLE = 0; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr; DT_DC_TRACE_BUF = nullptr; DT_DC_VISIT_BUF = nullptr; DT_DC_TRACE_MAX = 0; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1370,6 +1370,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // Single authoritative DeepCache eligibility + canonical role schedule (shared identically by loop, fallback, and eager).
   // When AF3_DIFF_DEEPCACHE is unset/0: dcOn is false immediately with zero allocations, zero frame changes, zero overhead.
   bool dcOn = false;
+  int dcPlannedF = 0, dcPlannedC = 0;
+  const char* dcDeclineReason = nullptr;
   std::vector<int> dcRoles;
   float* dDcDeltaInit = nullptr;
   size_t dcDeltaBytes = 0;
@@ -1414,6 +1416,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     if (nC > 0) {
       dcOn = true;
+      dcPlannedF = nF; dcPlannedC = nC;
       // Reserve AND zero dt.dcDelta + source-step tag BEFORE precomputeNow so conditioning VRAM budgets see
       // post-cache free memory and no cached state or source tag can ever cross jobs or overflow retries.
       const size_t dcDeltaElems = (size_t)dfOpt->n * (size_t)ns * 768;
@@ -1446,8 +1449,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       if (diffDcTrace()) {
         DT_DC_TRACE_BUF = scratch<int>("dt.dcTrace", (size_t)steps * 3);
+        DT_DC_VISIT_BUF = scratch<int>("dt.dcVisit", (size_t)steps + 1);
         DT_DC_TRACE_MAX = steps;
         CK(cudaMemsetAsync(DT_DC_TRACE_BUF, 0, (size_t)steps * 3 * sizeof(int), STREAM));
+        CK(cudaMemsetAsync(DT_DC_VISIT_BUF, 0, ((size_t)steps + 1) * sizeof(int), STREAM));
         std::string rstr;
         rstr.reserve(steps);
         for (int s = 1; s <= steps; ++s) rstr.push_back(dcRoles[s] == 1 ? 'F' : (dcRoles[s] == 2 ? 'C' : '.'));
@@ -1455,10 +1460,31 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                 dfOpt->n, dcStopStep, nF, nC, steps - nF - nC, steps, rstr.c_str());
       }
     } else {
+      dcDeclineReason = "no_full_pair";
       dcRoles.clear();
     }
+  } else if (diffDcEnabled()) {
+    if (!lfmath::allowToma()) dcDeclineReason = "no_toma";
+    else if (fl90::PV_HACC_OFF) dcDeclineReason = "pv_hacc_off";
+    else if (fl90::PV_HACC_HOLD) dcDeclineReason = "pv_hacc_hold";
+    else if (fl90::PV_TRUNK_REDONE) dcDeclineReason = "trunk_redone";
+    else if (!tomaEnabled()) dcDeclineReason = "toma_disabled";
+    else if (!dfOpt || dfOpt->n <= 0 || ns <= 0 || steps < 2) dcDeclineReason = "shape";
+    else if (!DIFF_HALF || !hopperKernels()) dcDeclineReason = "arch_or_fp32";
+    else if (!preDialectAllow().second || M.flag("diffusion.transformer.noResidual") ||
+             M.flag("trunk.dialect.structuralTokens") || M.flag("trunk.dialect.chaiDiffusionConditioning")) dcDeclineReason = "dialect";
+    else dcDeclineReason = "ineligible";
   }
-  if (diffDcEnabled()) CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  if (diffDcEnabled()) {
+    if (dcOn) {
+      fprintf(stderr, "[DIFF_DEEPCACHE] active=1 n=%d fresh=%d cached=%d steps=%d\n",
+              dfOpt->n, dcPlannedF, dcPlannedC, steps);
+    } else {
+      fprintf(stderr, "[DIFF_DEEPCACHE] active=0 n=%d fresh=0 cached=0 steps=%d reason=%s\n",
+              dfOpt ? dfOpt->n : 0, steps, dcDeclineReason ? dcDeclineReason : "ineligible");
+    }
+    CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  }
   auto setEagerDcStep = [&](int step1) {
     if (dcOn) {
       CK(cudaMemcpyAsync(dDcEagerStep, dDcStepSeq + (step1 - 1), sizeof(int), cudaMemcpyDeviceToDevice, STREAM));
@@ -1476,6 +1502,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (DT_DC_TRACE_BUF && nSteps > 0) {
         std::vector<int> hTr((size_t)nSteps * 3, 0);
         CK(cudaMemcpy(hTr.data(), DT_DC_TRACE_BUF, hTr.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        int visitsOk = 0, dup = 0, miss = 0;
+        if (DT_DC_VISIT_BUF) {
+          std::vector<int> hVis((size_t)nSteps + 1, 0);
+          CK(cudaMemcpy(hVis.data(), DT_DC_VISIT_BUF, hVis.size() * sizeof(int), cudaMemcpyDeviceToHost));
+          if (hVis[0] > 0) dup += hVis[0];
+          for (int s = 1; s <= nSteps; ++s) {
+            if (hVis[s] == 1) ++visitsOk;
+            else if (hVis[s] > 1) dup += (hVis[s] - 1);
+            else ++miss;
+          }
+        }
         unsigned nFExec = 0u, nCExec = 0u;
         int mismatch = 0;
         for (int s = 1; s <= nSteps; ++s) {
@@ -1490,8 +1527,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         }
         auto atB = [&](int s, int k) -> int { return (s >= 1 && s <= nSteps) ? hTr[(size_t)(s - 1) * 3 + k] : -1; };
         fprintf(stderr, "[DIFF_DC_EXEC] n=%d steps=%d fresh_exec=%u cached_exec=%u mismatch=%d "
+                        "visits_ok=%d/%d dup=%d miss=%d "
                         "b36=(%d,%d,%d) b37=(%d,%d,%d) b38=(%d,%d,%d) b92=(%d,%d,%d) b93=(%d,%d,%d)\n",
-                nTok, nSteps, nFExec, nCExec, mismatch,
+                nTok, nSteps, nFExec, nCExec, mismatch, visitsOk, nSteps, dup, miss,
                 atB(36, 0), atB(36, 1), atB(36, 2),
                 atB(37, 0), atB(37, 1), atB(37, 2),
                 atB(38, 0), atB(38, 1), atB(38, 2),
@@ -1574,10 +1612,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           TOMA_ACTIVE = 0; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_FINE_8A = qkWinA >= fine8ACut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
           DT_QKWIN_WARM = warmBlkOn && !tomaReady && !toma2Ready && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
-          int* svDcTr = DT_DC_TRACE_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
-          DT_DC_TRACE_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
+          int* svDcTr = DT_DC_TRACE_BUF; int* svDcVis = DT_DC_VISIT_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
+          DT_DC_TRACE_BUF = nullptr; DT_DC_VISIT_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
-          DT_DC_TRACE_BUF = svDcTr; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
+          DT_DC_TRACE_BUF = svDcTr; DT_DC_VISIT_BUF = svDcVis; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
           DT_QKWIN_WARM = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
@@ -1613,10 +1651,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           dtCondOffZero();
           TOMA_ACTIVE = tier; TOMA_PHASE = ph; ATOM_TOMA_ACTIVE = warmAtoma;
           lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = warmFine8A; lfmath::DIFF_QKVG8_WIN = warmWin;
-          int* svDcTr = DT_DC_TRACE_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
-          DT_DC_TRACE_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
+          int* svDcTr = DT_DC_TRACE_BUF; int* svDcVis = DT_DC_VISIT_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
+          DT_DC_TRACE_BUF = nullptr; DT_DC_VISIT_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
           denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]);
-          DT_DC_TRACE_BUF = svDcTr; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
+          DT_DC_TRACE_BUF = svDcTr; DT_DC_VISIT_BUF = svDcVis; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
           TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
