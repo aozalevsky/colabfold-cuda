@@ -330,7 +330,10 @@ static std::string approxModeTag() {
   if (lfmath::approxLevel() < 2) return " (--approx)";
   std::string s = lfmath::approxLevel() >= 3 ? " (--approx=3" : " (--approx=2";
   if (lfmath::allowSpatt()) s += " --spatt";
-  if (lfmath::allowToma()) s += " --toma";
+  if (lfmath::allowToma()) {
+    s += " --toma";
+    if (diffDcEnabled()) s += " [deepcache]";
+  }
   return s + ")";
 }
 

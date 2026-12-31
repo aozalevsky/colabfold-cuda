@@ -1528,6 +1528,132 @@ inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
 }
+// Opt-in SE(3) Frame-Aligned Direct Hidden-State DeepCache across consecutive coarse diffusion steps
+// (AF3_DIFF_DEEPCACHE=0 default = 0 B exact OFF, 0% OFF-path overhead).
+// When AF3_DIFF_DEEPCACHE=1 on eligible Hopper AF3/OB0 --toma folds (stride-2, full 24-block skip):
+//   - Active on coarse steps 2..fine8ACut-1 (on default T=200 geometric, fine8ACut aligns the raw 8.2 A
+//     crossing at step 90 to step 93, with step 92 ending at 6.78 A; gives 45 fresh + 45 cached steps at
+//     L=200 and 44+44 across the ToMA tier boundary at L>=400, while steps 93..200 run 100% untouched).
+//   - Fresh step (role=1) runs all 24 blocks and saves the terminal activation (including block 23's
+//     sigmH-gated FFN residual) into dt.dcDelta; cached step (role=2) reuses the fresh step's SE(3)
+//     frame (R=I, trans=trans_fresh) and restores dt.dcDelta directly into the decoder input (0/24 blocks).
+//   - Nonfinite values and FP16 narrowing overflow report into LF_FL_PVOVF (fl90::pvOverflowed() retries
+//     with PV_HACC_OFF=true, which disables DeepCache).
+//   - AF3_DIFF_DEEPCACHE_TRACE=1 prints planned and GPU-executed role counts to stderr;
+//     AF3_DIFF_DEEPCACHE_FORCE_OVF=1|2 is a test-only one-shot fault injector (1: save NaN, 2: restore FP16 ovf).
+inline bool diffDcEnabled() {
+  static const bool v = [] {
+    const char* s = getenv("AF3_DIFF_DEEPCACHE");
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long x = strtol(s, &end, 10);
+    if (end == s) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    return *end == '\0' && x == 1;
+  }();
+  return v;
+}
+inline bool diffDcTrace() {
+  static const bool v = getenv("AF3_DIFF_DEEPCACHE_TRACE") && atoi(getenv("AF3_DIFF_DEEPCACHE_TRACE")) != 0;
+  return v;
+}
+inline LF_TLS int DT_DC_ROLE = 0; // 0=normal, 1=fresh-save, 2=cached-skip
+inline LF_TLS int* DT_DC_SRC_PTR = nullptr;        // [1] device 1-based source step of dt.dcDelta (cleared on job start/end/retry)
+inline LF_TLS const int* DT_DC_STEP_PTR = nullptr; // [1] device 0-based active step index (dLoopState in loopPath, dDcEagerStep in eager)
+inline LF_TLS int* DT_DC_TRACE_BUF = nullptr;      // [steps*3] (abs_step, role, src_step), non-null only when AF3_DIFF_DEEPCACHE_TRACE=1
+inline LF_TLS int DT_DC_TRACE_MAX = 0;
+
+__global__ void dcTraceNormalK(const int* __restrict__ dStepIdx, int* __restrict__ srcPtr,
+                               int* __restrict__ traceBuf, int maxSteps) {
+  const int absStep = dStepIdx ? (dStepIdx[0] + 1) : 0;
+  if (srcPtr) *srcPtr = 0;
+  if (traceBuf && absStep >= 1 && absStep <= maxSteps) {
+    const int off = (absStep - 1) * 3;
+    traceBuf[off + 0] = absStep;
+    traceBuf[off + 1] = 0;
+    traceBuf[off + 2] = 0;
+  }
+}
+
+template <int ACT_MODE>
+__device__ __forceinline__ float dcLoadAct(const float* act32, const void* act16, size_t idx) {
+  if constexpr (ACT_MODE == 2) {
+    return __half2float(reinterpret_cast<const __half*>(act16)[idx]) * 64.f;
+  } else if constexpr (ACT_MODE == 1) {
+    return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(act16)[idx]);
+  } else {
+    return act32[idx];
+  }
+}
+template <int ACT_MODE, class TY>
+__global__ void __launch_bounds__(256)
+dcSaveK(const float* __restrict__ act32, const void* __restrict__ act16,
+        const TY* __restrict__ y, const TY* __restrict__ gate, int ldg, int period,
+        float* __restrict__ dcDeltaBuf, size_t krows, int C, unsigned* __restrict__ ovf, bool forceNan,
+        const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf, int maxSteps) {
+  const size_t total = krows * (size_t)C;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  if (idx == 0) {
+    const int absStep = dStepIdx ? (dStepIdx[0] + 1) : 0;
+    if (srcPtr) *srcPtr = absStep;
+    if (traceBuf && absStep >= 1 && absStep <= maxSteps) {
+      const int off = (absStep - 1) * 3;
+      traceBuf[off + 0] = absStep;
+      traceBuf[off + 1] = 1;
+      traceBuf[off + 2] = absStep;
+    }
+  }
+  float v = dcLoadAct<ACT_MODE>(act32, act16, idx);
+  if (y) {
+    const unsigned long long oR = LF_DT_OFF[1];
+    if (oR) gate += oR;
+    const size_t row = idx / (size_t)C;
+    const int c = (int)(idx - row * (size_t)C);
+    const size_t pr = row % (size_t)period;
+    const float gv = toF(gate[pr * (size_t)ldg + c]);
+    v += toF(y[idx]) * (std::is_same_v<TY, half> ? sigmH(gv) : sigm(gv));
+  }
+  if (forceNan && idx == 0) v = __int_as_float(0x7fc00000);
+  if (!isfinite(v) && ovf) atomicExch(ovf, 1u);
+  dcDeltaBuf[idx] = v;
+}
+template <int ACT_MODE>
+__global__ void __launch_bounds__(256)
+dcRestoreK(float* __restrict__ act32, void* __restrict__ act16,
+           const float* __restrict__ dcDeltaBuf, size_t krows, int C,
+           bool mirror32, unsigned* __restrict__ ovf, bool forceOvf,
+           const int* __restrict__ dStepIdx, int* __restrict__ srcPtr, int* __restrict__ traceBuf, int maxSteps) {
+  const size_t total = krows * (size_t)C;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  if (idx == 0) {
+    const int absStep = dStepIdx ? (dStepIdx[0] + 1) : 0;
+    const int src = srcPtr ? *srcPtr : 0;
+    if (srcPtr && (src <= 0 || (absStep > 0 && src != absStep - 1)) && ovf) atomicExch(ovf, 1u);
+    if (traceBuf && absStep >= 1 && absStep <= maxSteps) {
+      const int off = (absStep - 1) * 3;
+      traceBuf[off + 0] = absStep;
+      traceBuf[off + 1] = 2;
+      traceBuf[off + 2] = src;
+    }
+  }
+  float v = dcDeltaBuf[idx];
+  if (forceOvf && idx == 0) v = 1e7f;
+  bool bad = !isfinite(v);
+  if constexpr (ACT_MODE == 2) {
+    const float s = v * 0.015625f;
+    if (!isfinite(s) || fabsf(s) > 65504.f) bad = true;
+    reinterpret_cast<__half*>(act16)[idx] = __float2half_rn(s);
+    if (mirror32) act32[idx] = v;
+  } else if constexpr (ACT_MODE == 1) {
+    reinterpret_cast<__nv_bfloat16*>(act16)[idx] = __float2bfloat16(v);
+    if (mirror32) act32[idx] = v;
+  } else {
+    act32[idx] = v;
+  }
+  if (bad && ovf) atomicExch(ovf, 1u);
+}
 // (#855b, fable, sample counts below five; not a score item) Every tuned form of this dispatcher asks rows == 5 * period, so a job
 // with 1..4 samples ran gatedAddAdaLnVecK (one block a row) for all 48 calls of a step. gatedAddAdaLnW32K with one token a block
 // is one warp a sample (sample = warp, row = sample * period + token; no shared memory, no block barrier), so a block of
@@ -5094,7 +5220,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* gNorm; T* gRaw;
   if constexpr (std::is_same_v<T, half>) { if (preG) { gNorm = DT_PRE_GN; gRaw = DT_PRE_GR; } }
   if (!preG) { gNorm = scratch<T>("dt.gNorm", (size_t)sN * ldn); gRaw = scratch<T>("dt.gRaw", (size_t)sN * ldr); }
-  if (held && DT_PHASE != 2 && !preG) {
+  if (held && DT_PHASE != 2 && !preG && DT_DC_ROLE != 2) {
     T* cn = scratch<T>("dt.cn", (size_t)sN * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)sN * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
@@ -5253,17 +5379,51 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool actF16Shape = actBf16Shape && tc.nblocks <= 24 && actF16Eligible(n, krows, C, ldr, ldn, tok, noResidual);
   if (ENC_ACT32_SKIPPED && !actBf16Shape) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without actBf16Shape\n"); lfExit(1); }
   DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
+  const int dcRole = DT_DC_ROLE;
   if (actBf16Shape) {
     DT_ACT_BF16 = scratch<__nv_bfloat16>("dt.act16", (size_t)std::max((size_t)krows, sRows) * C);
     DT_ACT_F16 = actF16Shape;
     if (actF16Shape) fl90::PV_HACC_USED = true;
-    if (!(ENC_ACT16 == DT_ACT_BF16 && ENC_ACT16_N == (size_t)krows * C && ENC_ACT16_IS_F16 == actF16Shape)) {
+    if (dcRole != 2 && !(ENC_ACT16 == DT_ACT_BF16 && ENC_ACT16_N == (size_t)krows * C && ENC_ACT16_IS_F16 == actF16Shape)) {
       if (ENC_ACT32_SKIPPED) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct before act16 fallback\n"); lfExit(1); }
       if (actF16Shape) f32ToF16ScaleK<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
       else             f32ToBf16K<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
     }
   }
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
+  if (dcRole == 0 && DT_DC_TRACE_BUF) {
+    dcTraceNormalK<<<1, 1, 0, STREAM>>>(DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+  }
+  if (dcRole) {
+    if (tok || shardedQ || noResidual || ADA_RAW || DT_QKWIN_WARM || tc.nblocks != 24 || C != 768 || krows <= 0 || tc.pn16 != nullptr || tc.oneBlock) {
+      fprintf(stderr, "AF3_DIFF_DEEPCACHE: transformer eligibility mismatch (role=%d nblocks=%d C=%d krows=%d lazy=%d qkw=%d)\n",
+              dcRole, tc.nblocks, C, krows, (int)(tc.pn16 != nullptr || tc.oneBlock), (int)DT_QKWIN_WARM);
+      lfExit(1);
+    }
+    if (dcRole == 2) {
+      fl90::PV_HACC_USED = true;
+      const float* dcDeltaBuf = scratch<float>("dt.dcDelta", sRows * C);
+      const bool mirror32 = !DT_DEFER_LAST || !DT_ACT_BF16;
+      unsigned* ovf = fl90::pvOvfPtr();
+      static LF_TLS int forceOvf = getenv("AF3_DIFF_DEEPCACHE_FORCE_OVF") ? atoi(getenv("AF3_DIFF_DEEPCACHE_FORCE_OVF")) : 0;
+      const bool injOvf = (forceOvf == 2);
+      if (injOvf) forceOvf = 0;
+      const unsigned gr = blocks((size_t)krows * (size_t)C);
+      if (DT_ACT_BF16 && DT_ACT_F16)
+        dcRestoreK<2><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, dcDeltaBuf, (size_t)krows, C, mirror32, ovf, injOvf,
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+      else if (DT_ACT_BF16)
+        dcRestoreK<1><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, dcDeltaBuf, (size_t)krows, C, mirror32, ovf, injOvf,
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+      else
+        dcRestoreK<0><<<gr, 256, 0, STREAM>>>(at(act, C), nullptr, dcDeltaBuf, (size_t)krows, C, true, ovf, injOvf,
+                                              DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+      if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
+        DT_LAST_RES = { nullptr, nullptr, 0, n, false, DT_ACT_BF16, DT_ACT_F16 };
+      DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
+      return;
+    }
+  }
   struct DtBlkReset { ~DtBlkReset() { lfmath::DT_BLK = -1; } } dtBlkReset;
   for (int b = 0; b < tc.nblocks; ++b) {
     // (#1291 / #1238 bonds) The one-byte y has 2 mantissa bits; in the late steps the first token blocks make the bonds (#1234), and there it
@@ -6247,7 +6407,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         bool dDone = false;
         if constexpr (std::is_same_v<T, half>) {
           static const bool downOn = getenv("AF3_CTLN") && atoi(getenv("AF3_CTLN")) >= 2;   // (the down projection too: 48-row tiles stream 590 KB of weights a CTA - L2-bound, slower)
-          if (downOn && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
+          if (downOn && !(dcRole == 1 && b + 1 == tc.nblocks) && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
             const bool last = b + 1 == tc.nblocks;
             const T* gN = gNorm + (size_t)(b + 1) * 4 * C;
             ctln90::run(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C, wRnd(4)), krows, I, at(act, C), at(z + C, ldr), ldr,
@@ -6307,6 +6467,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
+  }
+  // DeepCache fresh save: capture block 23's terminal activation (matching deferred decoder's sigmH) without altering DT_LAST_RES.
+  if (dcRole == 1) {
+    fl90::PV_HACC_USED = true;
+    float* dcDeltaBuf = scratch<float>("dt.dcDelta", sRows * C);
+    const T* zLast = gRaw + (size_t)(tc.nblocks - 1) * 2 * C + C;
+    const T* yPtr = !prevFused ? at(proj, C) : nullptr;
+    const T* gPtr = !prevFused ? at(zLast, ldr) : nullptr;
+    unsigned* ovf = fl90::pvOvfPtr();
+    static LF_TLS int forceNan = getenv("AF3_DIFF_DEEPCACHE_FORCE_OVF") ? atoi(getenv("AF3_DIFF_DEEPCACHE_FORCE_OVF")) : 0;
+    const bool injNan = (forceNan == 1);
+    if (injNan) forceNan = 0;
+    const unsigned gr = blocks((size_t)krows * (size_t)C);
+    if (DT_ACT_BF16 && DT_ACT_F16)
+      dcSaveK<2, T><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+    else if (DT_ACT_BF16)
+      dcSaveK<1, T><<<gr, 256, 0, STREAM>>>(at(act, C), DT_ACT_BF16, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
+    else
+      dcSaveK<0, T><<<gr, 256, 0, STREAM>>>(at(act, C), nullptr, yPtr, gPtr, (int)ldr, n, dcDeltaBuf, (size_t)krows, C, ovf, injNan,
+                                            DT_DC_STEP_PTR, DT_DC_SRC_PTR, DT_DC_TRACE_BUF, DT_DC_TRACE_MAX);
   }
   // the last block's transition residual
   if (krows && !prevFused) {
@@ -6935,6 +7117,11 @@ struct DiffusionFold {
   int tomaGraphNs[2][2] = { { 0, 0 }, { 0, 0 } };
   bool tomaGraphLate1A[2][2] = { { false, false }, { false, false } }, tomaGraphTrimLate[2][2] = { { false, false }, { false, false } }, tomaGraphFine8A[2][2] = { { false, false }, { false, false } }, tomaGraphAtoma[2][2] = { { false, false }, { false, false } }, tomaGraphQkWin[2][2] = { { false, false }, { false, false } };
   bool eagerTomaDone[2][2] = { { false, false }, { false, false } };
+  cudaGraphExec_t dcGraph[2] = { nullptr, nullptr };
+  const float* dcGraphInput[2] = { nullptr, nullptr };
+  int dcGraphNs[2] = { 0, 0 }, dcGraphToma[2] = { 0, 0 };
+  bool dcGraphLate1A[2] = { false, false }, dcGraphTrimLate[2] = { false, false }, dcGraphFine8A[2] = { false, false }, dcGraphAtoma[2] = { false, false }, dcGraphQkWin[2] = { false, false };
+  bool eagerDcDone[2] = { false, false };
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerAtoma = false; int eagerToma = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -6978,6 +7165,7 @@ inline void destroyDiffusionGraphs(DiffusionFold& f) {
     for (int ph = 0; ph < 2; ++ph) {
       if (f.tomaGraph[ti][ph]) { CK(cudaGraphExecDestroy(f.tomaGraph[ti][ph])); f.tomaGraph[ti][ph] = nullptr; }
     }
+    if (f.dcGraph[ti]) { CK(cudaGraphExecDestroy(f.dcGraph[ti])); f.dcGraph[ti] = nullptr; }
   }
 }
 inline LF_TLS bool GRAPHS = true;
@@ -8810,7 +8998,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const bool tomaRun = (tomaTier > 0) && tomaCur.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
   const bool atomaRun = ATOM_TOMA_ACTIVE && f.atoma.ready && !tok && !needTap;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = DT_DC_ROLE != 2 && !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
@@ -8830,7 +9018,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
   ENC_ACT32_SKIP_ARM = ENC_ACT16_ARM && dec16 && !needActTap;
   ENC_ACT32_SKIPPED = false;
-  ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
+  ENC_AGG_LN = (DT_DC_ROLE != 2 && ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
                 DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
   ENC_AGG_PROJ = (DIFF_HALF && !needTap) ? aggProjLaunch : nullptr;
   if (atomaRun) {
@@ -8922,7 +9110,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   if (dec16) {
     actH = scratch<half>("dn.actH", rows * perToken);
     const DtLastRes lr = DT_LAST_RES;
-    if (ENC_ACT32_SKIPPED && !(lr.pending && lr.act16)) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without deferred act16\n"); lfExit(1); }
+    if (ENC_ACT32_SKIPPED && !lr.act16) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without deferred act16\n"); lfExit(1); }
     ENC_ACT32_SKIPPED = false;
     if (tomaRun) {
       const dim3 gridU((unsigned)NS, (unsigned)((n + 7) / 8));
@@ -8935,6 +9123,10 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
           tomaUnmergeAddLnHalf768K<true, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, tomaCur.d_tok2m,
               lr.y, lr.g, lr.ld, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
         }
+      } else if (lr.act16) {
+        auto kln = lr.actF16 ? tomaUnmergeAddLnHalf768K<false, true, true> : tomaUnmergeAddLnHalf768K<false, true, false>;
+        kln<<<gridU, 256, 0, STREAM>>>(act, reinterpret_cast<const float*>(lr.act16), tomaActM0, tomaCur.d_tok2m,
+            nullptr, nullptr, 0, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
       } else {
         tomaUnmergeAddLnHalf768K<false, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, tomaCur.d_tok2m,
             nullptr, nullptr, 0, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
@@ -8946,6 +9138,10 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
             W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
       }
       else addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    } else if (lr.act16) {
+      auto kln = lr.actF16 ? addLnHalf768K<false, true, true> : addLnHalf768K<false, true, false>;
+      kln<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), nullptr, nullptr, 0, 1, rows,
           W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
     }
     else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
@@ -9076,6 +9272,34 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
       f.tomaGraphTrimLate[ti][tPh] = trimLate; f.tomaGraphFine8A[ti][tPh] = fine8A; f.tomaGraphAtoma[ti][tPh] = atomaNow; f.tomaGraphQkWin[ti][tPh] = lfmath::DIFF_QKVG8_WIN;
     }
     CK(cudaGraphLaunch(f.tomaGraph[ti][tPh], STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
+  if (DT_DC_ROLE) {
+    const int di = (DT_DC_ROLE == 2) ? 1 : 0;
+    if (baseShapeChanged || tomaNow != f.eagerToma) {
+      f.eagerDcDone[0] = f.eagerDcDone[1] = false;
+    }
+    const bool needG = !f.dcGraph[di] || positionsNoisy != f.dcGraphInput[di] || NS != f.dcGraphNs[di] ||
+                       late1A != f.dcGraphLate1A[di] || trimLate != f.dcGraphTrimLate[di] || fine8A != f.dcGraphFine8A[di] ||
+                       tomaNow != f.dcGraphToma[di] || atomaNow != f.dcGraphAtoma[di] || lfmath::DIFF_QKVG8_WIN != f.dcGraphQkWin[di];
+    if (!GRAPHS || STAGES || f.calls++ == 0 || (!f.eagerDcDone[di] && needG)) {
+      f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerFine8A = fine8A; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
+      f.eagerDcDone[di] = true;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (needG) {
+      if (f.dcGraph[di]) CK(cudaGraphExecDestroy(f.dcGraph[di]));
+      cudaGraph_t g;
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&f.dcGraph[di], g, 0));
+      CK(cudaGraphDestroy(g));
+      f.dcGraphInput[di] = positionsNoisy; f.dcGraphNs[di] = NS; f.dcGraphLate1A[di] = late1A;
+      f.dcGraphTrimLate[di] = trimLate; f.dcGraphFine8A[di] = fine8A; f.dcGraphToma[di] = tomaNow;
+      f.dcGraphAtoma[di] = atomaNow; f.dcGraphQkWin[di] = lfmath::DIFF_QKVG8_WIN;
+    }
+    CK(cudaGraphLaunch(f.dcGraph[di], STREAM));
     return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
   }
   const bool newShape = baseShapeChanged || tomaNow != f.eagerToma;

@@ -1045,7 +1045,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
   initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
   float* dRot = scratch<float>("sample.rot", rot.size());
-  CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  if (!diffDcEnabled()) CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dMask = scratch<float>("sample.mask", atoms);
   CK(cudaMemcpyAsync(dMask, mask.data(), atoms * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
@@ -1059,7 +1059,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; DT_DC_ROLE = 0; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr; DT_DC_TRACE_BUF = nullptr; DT_DC_TRACE_MAX = 0; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1367,6 +1367,144 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   const bool qkWinOn = dfOpt && qkWinB > qkWinA && fp8TriHopper() && lfmath::allowApprox2() &&
                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE;
   auto isQkWin = [&](int step) -> bool { return qkWinOn && step >= qkWinA && step < qkWinB; };
+  // Single authoritative DeepCache eligibility + canonical role schedule (shared identically by loop, fallback, and eager).
+  // When AF3_DIFF_DEEPCACHE is unset/0: dcOn is false immediately with zero allocations, zero frame changes, zero overhead.
+  bool dcOn = false;
+  std::vector<int> dcRoles;
+  float* dDcDeltaInit = nullptr;
+  size_t dcDeltaBytes = 0;
+  int* dDcEagerStep = nullptr;
+  int* dDcStepSeq = nullptr;
+  std::vector<int> dcStepSeqHost;
+  const bool dcEligible = diffDcEnabled() && dfOpt && dfOpt->n > 0 && steps >= 2 && ns > 0 &&
+      lfmath::allowToma() && tomaEnabled() && DIFF_HALF &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE && hopperKernels() &&
+      !splitTokens() && sh::DLO < 0 && !ADA_RAW && !realign && opt.motifSlots.empty() && !opt.multistep && !FRAME_HOOK &&
+      !M.flag("diffusion.transformer.noResidual") && !M.flag("trunk.dialect.structuralTokens") &&
+      !M.flag("trunk.dialect.chaiDiffusionConditioning") && preDialectAllow().second &&
+      !M.has("oracle.stages.stages.encoder.tokenAct") && !M.has("oracle.stages.stages.transformer.out") &&
+      !M.has("oracle.stages.stages.transformer.act") &&
+      (int)M.meta("diffusion.transformer.channels") == 768 && (int)M.meta("diffusion.perTokenChannels") == 768 &&
+      (int)M.meta("diffusion.transformer.heads") == 16 && (int)M.meta("diffusion.transformer.dimension") == 48 &&
+      TCACHE.ready && TCACHE.pn16 == nullptr && !TCACHE.oneBlock && TCACHE.nblocks == 24;
+  if (dcEligible) {
+    const int dcStopStep = std::min({fine8ACut, cutStep, steps}); // keep fine8ACut..steps, late1A, and final step untouched
+    std::vector<int> dcCuts;
+    auto addDcCut = [&](int c) { if (c > 2 && c < dcStopStep) dcCuts.push_back(c); };
+    if (tomaReady && tomaCut > 1) addDcCut(tomaCut);
+    if (toma2Ready && tomaCut2 > 1) addDcCut(tomaCut2);
+    if (qkWinOn) { addDcCut(qkWinA); addDcCut(qkWinB); }
+    std::sort(dcCuts.begin(), dcCuts.end());
+    dcCuts.erase(std::unique(dcCuts.begin(), dcCuts.end()), dcCuts.end());
+    dcCuts.push_back(dcStopStep);
+    dcRoles.assign(steps + 1, 0);
+    int nF = 0, nC = 0;
+    int sCur = 2;
+    for (int cut : dcCuts) {
+      const int sEnd = cut - 1;
+      const int tier = (sCur <= sEnd) ? isToma(sCur) : 0;
+      if (sCur <= sEnd && !(tier > 0 && isTierStagger(tier))) {
+        const int nFull = ((sEnd - sCur + 1) / 2) * 2;
+        for (int off = 0; off < nFull; ++off) {
+          dcRoles[sCur + off] = (off & 1) ? 2 : 1;
+          if (off & 1) ++nC; else ++nF;
+        }
+      }
+      sCur = cut;
+    }
+    if (nC > 0) {
+      dcOn = true;
+      // Reserve AND zero dt.dcDelta + source-step tag BEFORE precomputeNow so conditioning VRAM budgets see
+      // post-cache free memory and no cached state or source tag can ever cross jobs or overflow retries.
+      const size_t dcDeltaElems = (size_t)dfOpt->n * (size_t)ns * 768;
+      dcDeltaBytes = dcDeltaElems * sizeof(float);
+      dDcDeltaInit = scratch<float>("dt.dcDelta", dcDeltaElems);
+      CK(cudaMemsetAsync(dDcDeltaInit, 0, dcDeltaBytes, STREAM));
+      DT_DC_SRC_PTR = scratch<int>("dt.dcSrcStep", 1);
+      CK(cudaMemsetAsync(DT_DC_SRC_PTR, 0, sizeof(int), STREAM));
+      dDcEagerStep = scratch<int>("dt.dcEagerStep", 1);
+      dDcStepSeq = scratch<int>("dt.dcStepSeq", steps);
+      dcStepSeqHost.resize(steps);
+      for (int i = 0; i < steps; ++i) dcStepSeqHost[i] = i;
+      CK(cudaMemcpyAsync(dDcStepSeq, dcStepSeqHost.data(), (size_t)steps * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      int lastFresh = -1;
+      for (int step = 1; step <= steps; ++step) {
+        if (dcRoles[step] == 1) {
+          lastFresh = step;
+        } else if (dcRoles[step] == 2 && lastFresh >= 1) {
+          for (int k = 0; k < ns; ++k) {
+            const float* rf = &rot[((size_t)(lastFresh - 1) * ns + k) * 12];
+            float* rc = &rot[((size_t)(step - 1) * ns + k) * 12];
+            rc[0] = 1.f; rc[1] = 0.f; rc[2] = 0.f;
+            rc[3] = 0.f; rc[4] = 1.f; rc[5] = 0.f;
+            rc[6] = 0.f; rc[7] = 0.f; rc[8] = 1.f;
+            rc[9] = rf[9]; rc[10] = rf[10]; rc[11] = rf[11];
+          }
+        } else {
+          lastFresh = -1;
+        }
+      }
+      if (diffDcTrace()) {
+        DT_DC_TRACE_BUF = scratch<int>("dt.dcTrace", (size_t)steps * 3);
+        DT_DC_TRACE_MAX = steps;
+        CK(cudaMemsetAsync(DT_DC_TRACE_BUF, 0, (size_t)steps * 3 * sizeof(int), STREAM));
+        std::string rstr;
+        rstr.reserve(steps);
+        for (int s = 1; s <= steps; ++s) rstr.push_back(dcRoles[s] == 1 ? 'F' : (dcRoles[s] == 2 ? 'C' : '.'));
+        fprintf(stderr, "[DIFF_DC] n=%d stop=%d fresh=%d cached=%d normal=%d steps=%d roles=%s\n",
+                dfOpt->n, dcStopStep, nF, nC, steps - nF - nC, steps, rstr.c_str());
+      }
+    } else {
+      dcRoles.clear();
+    }
+  }
+  if (diffDcEnabled()) CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  auto setEagerDcStep = [&](int step1) {
+    if (dcOn) {
+      CK(cudaMemcpyAsync(dDcEagerStep, dDcStepSeq + (step1 - 1), sizeof(int), cudaMemcpyDeviceToDevice, STREAM));
+      DT_DC_STEP_PTR = dDcEagerStep;
+    }
+  };
+  struct DcEndGuard {
+    bool active;
+    int nTok, nSteps;
+    const std::vector<int>& roles;
+    float* deltaPtr;
+    size_t deltaBytes;
+    ~DcEndGuard() {
+      if (!active) return;
+      if (DT_DC_TRACE_BUF && nSteps > 0) {
+        std::vector<int> hTr((size_t)nSteps * 3, 0);
+        CK(cudaMemcpy(hTr.data(), DT_DC_TRACE_BUF, hTr.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        unsigned nFExec = 0u, nCExec = 0u;
+        int mismatch = 0;
+        for (int s = 1; s <= nSteps; ++s) {
+          const int a = hTr[(size_t)(s - 1) * 3 + 0];
+          const int r = hTr[(size_t)(s - 1) * 3 + 1];
+          const int src = hTr[(size_t)(s - 1) * 3 + 2];
+          if (r == 1) ++nFExec;
+          else if (r == 2) ++nCExec;
+          const int expRole = roles[s];
+          const int expSrc = (expRole == 2) ? (s - 1) : ((expRole == 1) ? s : 0);
+          if (a != s || r != expRole || src != expSrc) ++mismatch;
+        }
+        auto atB = [&](int s, int k) -> int { return (s >= 1 && s <= nSteps) ? hTr[(size_t)(s - 1) * 3 + k] : -1; };
+        fprintf(stderr, "[DIFF_DC_EXEC] n=%d steps=%d fresh_exec=%u cached_exec=%u mismatch=%d "
+                        "b36=(%d,%d,%d) b37=(%d,%d,%d) b38=(%d,%d,%d) b92=(%d,%d,%d) b93=(%d,%d,%d)\n",
+                nTok, nSteps, nFExec, nCExec, mismatch,
+                atB(36, 0), atB(36, 1), atB(36, 2),
+                atB(37, 0), atB(37, 1), atB(37, 2),
+                atB(38, 0), atB(38, 1), atB(38, 2),
+                atB(92, 0), atB(92, 1), atB(92, 2),
+                atB(93, 0), atB(93, 1), atB(93, 2));
+      }
+      if (DT_DC_SRC_PTR) CK(cudaMemsetAsync(DT_DC_SRC_PTR, 0, sizeof(int), STREAM));
+      if (deltaPtr && deltaBytes) CK(cudaMemsetAsync(deltaPtr, 0, deltaBytes, STREAM));
+    }
+  } dcEndGuard{ dcOn, dfOpt ? dfOpt->n : 0, steps, dcRoles, dDcDeltaInit, dcDeltaBytes };
+#if CUDART_VERSION >= 12040
+  if (dfOpt && dcOn && loopPath) dfOpt->preWinWant = std::max(dfOpt->preWinWant, 2);
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -1391,8 +1529,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     lfmath::ATOM_E8_USED = false;
     lfmath::ATOM_FFN_E8_USED = false;
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, 0, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
+    setEagerDcStep(1);
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
+    if (dcOn) DT_DC_STEP_PTR = nullptr;
     TOMA_ACTIVE = 0;
     TOMA_PHASE = 0;
     ATOM_TOMA_ACTIVE = false;
@@ -1434,7 +1574,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           TOMA_ACTIVE = 0; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_FINE_8A = qkWinA >= fine8ACut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
           DT_QKWIN_WARM = warmBlkOn && !tomaReady && !toma2Ready && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
+          int* svDcTr = DT_DC_TRACE_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
+          DT_DC_TRACE_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
+          DT_DC_TRACE_BUF = svDcTr; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
           DT_QKWIN_WARM = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
@@ -1470,7 +1613,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           dtCondOffZero();
           TOMA_ACTIVE = tier; TOMA_PHASE = ph; ATOM_TOMA_ACTIVE = warmAtoma;
           lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = warmFine8A; lfmath::DIFF_QKVG8_WIN = warmWin;
+          int* svDcTr = DT_DC_TRACE_BUF; int* svDcSrc = DT_DC_SRC_PTR; const int* svDcStp = DT_DC_STEP_PTR;
+          DT_DC_TRACE_BUF = nullptr; DT_DC_SRC_PTR = nullptr; DT_DC_STEP_PTR = nullptr;
           denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]);
+          DT_DC_TRACE_BUF = svDcTr; DT_DC_SRC_PTR = svDcSrc; DT_DC_STEP_PTR = svDcStp;
           TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
@@ -1544,7 +1690,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       destroyDiffusionGraphs(*dfOpt);
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) {
+      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0, int bodyDcMode = 0) {
       // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
       //  only the noise conditioning's projection is copied then. AF3_DC_SINGLE_COPY=1 copies both; -1 poisons the plane, a test)
       static const int dcCopyEnv = getenv("AF3_DC_SINGLE_COPY") ? atoi(getenv("AF3_DC_SINGLE_COPY")) : 0;
@@ -1586,8 +1732,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1Use = ATOM_TOMA_ACTIVE ? dfOpt->atoma.q1C : q1;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
       DT_LN_CAPTURE = true;
+      if (dcOn) DT_DC_STEP_PTR = dLoopState;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       TOMA_PHASE = stagBody ? (tomaPhase0 ^ (bodyStep & 1)) : 0;
+      DT_DC_ROLE = (bodyDcMode == 3) ? ((bodyStep & 1) ? 2 : 1) : bodyDcMode;
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
       const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
@@ -1642,6 +1790,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       TOMA_ACTIVE = 0;
       TOMA_PHASE = 0;
       ATOM_TOMA_ACTIVE = false;
+      DT_DC_ROLE = 0;
+      DT_DC_STEP_PTR = nullptr;
       static const int forceOvfPhase = getenv("AF3_LOOP_FORCE_OVF_PHASE") ? atoi(getenv("AF3_LOOP_FORCE_OVF_PHASE")) : 0;
       if (forceOvfPhase && !fl90::PV_HACC_OFF && forceOvfPhase == (lfmath::DIFF_LATE_1A ? 2 : 1)) {
         fl90::PV_HACC_USED = true;
@@ -1649,7 +1799,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       };
-      auto buildLoop = [&](int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) -> cudaGraphExec_t {
+      auto buildLoop = [&](int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0, int bodyDcMode = 0) -> cudaGraphExec_t {
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH{};
@@ -1665,7 +1815,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
         CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
 #endif
-        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0);
+        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0, bodyDcMode);
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1715,17 +1865,57 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
       // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
       // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
-      if ((tomaReady && tomaCut > 1) || (toma2Ready && tomaCut2 > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn || (fine8ACut <= steps && trimCut > steps)) {
+      if ((tomaReady && tomaCut > 1) || (toma2Ready && tomaCut2 > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn || (fine8ACut <= steps && trimCut > steps) || dcOn) {
         const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
         const int c02 = (toma2Ready && tomaCut2 > 1) ? std::min(tomaCut2, steps + 1) : 1;
         const int cAtom = (atomTomaReady && atomTomaCut > 1) ? std::min(atomTomaCut, steps + 1) : 1;
         const int c2 = wantSplit ? cutStep : (steps + 1);
         const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
         const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-        struct TPh { int stopAt, bodySteps, toma; bool atoma, late, fine, win, fine8A; int tomaPhase0; };
+        struct TPh { int stopAt, bodySteps, toma; bool atoma, late, fine, win, fine8A; int tomaPhase0; int dcMode; };
         std::vector<TPh> ph;
         auto pushSpan = [&](int start, int end, int toma, bool atoma, bool late, bool fine, bool win, bool fine8A) {
           if (start > end) return;
+          if (dcOn) {
+            int cur = start;
+            while (cur <= end) {
+              if (dcRoles[cur] == 1 && cur + 1 <= end && dcRoles[cur + 1] == 2) {
+                int runEnd = cur + 1;
+                while (runEnd + 2 <= end && dcRoles[runEnd + 1] == 1 && dcRoles[runEnd + 2] == 2) runEnd += 2;
+                const int nFull = runEnd - cur + 1;
+                const int stepUnit = (unroll >= 2 && (unroll & 1) == 0) ? unroll : 2;
+                const int rem = nFull % stepUnit;
+                if (rem > 0) {
+                  ph.push_back({ cur + rem - 1, 2, toma, atoma, late, fine, win, fine8A, 0, 3 });
+                  cur += rem;
+                }
+                if (cur <= runEnd) ph.push_back({ runEnd, stepUnit, toma, atoma, late, fine, win, fine8A, 0, 3 });
+                cur = runEnd + 1;
+              } else if (dcRoles[cur] == 1 || dcRoles[cur] == 2) {
+                ph.push_back({ cur, 1, toma, atoma, late, fine, win, fine8A, 0, dcRoles[cur] });
+                ++cur;
+              } else {
+                int runEnd = cur;
+                while (runEnd + 1 <= end && dcRoles[runEnd + 1] == 0) ++runEnd;
+                const int len = runEnd - cur + 1;
+                if (toma > 0 && isTierStagger(toma)) {
+                  const int stepUnit = (unroll >= 2 && (unroll & 1) == 0) ? unroll : 2;
+                  int sc = cur, rem = len % stepUnit;
+                  if (rem >= 2) { const int er = rem & ~1; ph.push_back({ sc + er - 1, 2, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(sc, true), 0 }); sc += er; rem -= er; }
+                  if (rem == 1) { ph.push_back({ sc, 1, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(sc, true), 0 }); ++sc; }
+                  if (sc <= runEnd) ph.push_back({ runEnd, stepUnit, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(sc, true), 0 });
+                } else if (unroll > 1 && len >= unroll) {
+                  const int rem = len % unroll;
+                  if (rem > 0) ph.push_back({ cur + rem - 1, 1, toma, atoma, late, fine, win, fine8A, 0, 0 });
+                  ph.push_back({ runEnd, unroll, toma, atoma, late, fine, win, fine8A, 0, 0 });
+                } else {
+                  ph.push_back({ runEnd, 1, toma, atoma, late, fine, win, fine8A, 0, 0 });
+                }
+                cur = runEnd + 1;
+              }
+            }
+            return;
+          }
           const int len = end - start + 1;
           if (toma > 0 && isTierStagger(toma)) {
             const int stepUnit = (unroll >= 2 && (unroll & 1) == 0) ? unroll : 2;
@@ -1733,25 +1923,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             int rem = len % stepUnit;
             if (rem >= 2) {
               const int evenRem = rem & ~1;
-              ph.push_back({ cur + evenRem - 1, 2, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+              ph.push_back({ cur + evenRem - 1, 2, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true), 0 });
               cur += evenRem;
               rem -= evenRem;
             }
             if (rem == 1) {
-              ph.push_back({ cur, 1, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+              ph.push_back({ cur, 1, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true), 0 });
               cur += 1;
             }
             if (cur <= end) {
-              ph.push_back({ end, stepUnit, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+              ph.push_back({ end, stepUnit, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true), 0 });
             }
             return;
           }
           if (unroll > 1 && len >= unroll) {
             const int rem = len % unroll;
-            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win, fine8A, 0 });
-            ph.push_back({ end, unroll, toma, atoma, late, fine, win, fine8A, 0 });
+            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win, fine8A, 0, 0 });
+            ph.push_back({ end, unroll, toma, atoma, late, fine, win, fine8A, 0, 0 });
           } else {
-            ph.push_back({ end, 1, toma, atoma, late, fine, win, fine8A, 0 });
+            ph.push_back({ end, 1, toma, atoma, late, fine, win, fine8A, 0, 0 });
           }
         };
         std::vector<int> cuts;
@@ -1791,7 +1981,23 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             static const int winHeadEnv = getenv("AF3_QKVG8_WIN_HEAD") ? atoi(getenv("AF3_QKVG8_WIN_HEAD")) : -1;
             const bool winHeadOn = winHeadEnv >= 0 ? winHeadEnv != 0 : tomaRows <= 1500;
             const bool finishFirst = finishToma || (winHeadOn && qkWinOn && cuts[ci] <= steps);
-            if (phToma > 0 && isTierStagger(phToma)) {
+            if (dcOn && dcRoles[st] == 1 && st + 1 <= en && dcRoles[st + 1] == 2) {
+              int runEnd = st + 1;
+              while (runEnd + 2 <= en && dcRoles[runEnd + 1] == 1 && dcRoles[runEnd + 2] == 2) runEnd += 2;
+              const int nFull = runEnd - st + 1;
+              const int stepUnit = (unroll >= 2 && (unroll & 1) == 0) ? unroll : 2;
+              int headN = finishFirst ? nFull : ((nFull % stepUnit) + 2 * stepUnit);
+              if (headN > nFull) headN = nFull;
+              headN &= ~1;
+              if (headN >= 2) {
+                lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
+                headExec = buildLoop(st - 1 + headN, 2, phToma, phAtoma, 0, 3);
+                CK(cudaGraphLaunch(headExec, STREAM));
+                if (st + headN <= en) pushSpan(st + headN, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
+              } else {
+                pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
+              }
+            } else if (phToma > 0 && isTierStagger(phToma)) {
               int headN = finishFirst ? (spanLen & ~1) : (((spanLen % unroll) & ~1) + 2 * unroll);
               if (headN > spanLen) headN = spanLen & ~1;
               if (headN >= 2) {
@@ -1802,12 +2008,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
               } else {
                 pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
               }
-            } else {
+            } else if (!dcOn) {
               const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
               lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
               headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma, 0);
               CK(cudaGraphLaunch(headExec, STREAM));
-              if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, phFine8A, 0 });
+              if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, phFine8A, 0, 0 });
+            } else {
+              pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
             }
           } else {
             pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
@@ -1823,6 +2031,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                     p.stopAt, p.bodySteps, p.toma, p.atoma ? 1 : 0, p.late ? 1 : 0, p.fine ? 1 : 0);
           }
           fprintf(stderr, "\n");
+        }
+        if (dcOn && ph.empty()) {
+          std::vector<float> positions = download(dX, all3);
+          dumpTomaTrace(1, unroll);
+          if (headExec) CK(cudaGraphExecDestroy(headExec));
+          return positions;
         }
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
@@ -1864,10 +2078,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             DT_ACT16_F16_WANT = DT_ACT16_WANT && TCACHE.nblocks <= 24 && actF16Eligible(nmNext, ns * nmNext, Cdt, ldrDt, ldnDt, false, noResDt);
             DT_DEFER_LAST = false;
           }
-          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma, ph[i].tomaPhase0);
+          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma, ph[i].tomaPhase0, ph[i].dcMode);
           prevTomaTier = ph[i].toma;
         }
-        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
+        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; DT_DC_ROLE = 0;
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -2008,12 +2222,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       TOMA_ACTIVE = isToma(step);
       TOMA_PHASE = (TOMA_ACTIVE > 0) ? tomaPhaseForStep(step, isTierStagger(TOMA_ACTIVE)) : 0;
       ATOM_TOMA_ACTIVE = isAtomToma(step);
+      if (dcOn) { DT_DC_ROLE = dcRoles[step]; setEagerDcStep(step); }
       if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       TOMA_ACTIVE = 0;
       TOMA_PHASE = 0;
       ATOM_TOMA_ACTIVE = false;
+      if (dcOn) { DT_DC_ROLE = 0; DT_DC_STEP_PTR = nullptr; }
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
     std::vector<float> positions = download(dX, all3);
@@ -2029,6 +2245,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     TOMA_ACTIVE = isToma(step);
     TOMA_PHASE = (TOMA_ACTIVE > 0) ? tomaPhaseForStep(step, isTierStagger(TOMA_ACTIVE)) : 0;
     ATOM_TOMA_ACTIVE = isAtomToma(step);
+    if (dcOn) { DT_DC_ROLE = dcRoles[step]; setEagerDcStep(step); }
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
@@ -2039,6 +2256,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     TOMA_ACTIVE = 0;
     TOMA_PHASE = 0;
     ATOM_TOMA_ACTIVE = false;
+    if (dcOn) { DT_DC_ROLE = 0; DT_DC_STEP_PTR = nullptr; }
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
