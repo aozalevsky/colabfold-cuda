@@ -903,6 +903,7 @@ static int foldMain(int argc, char** argv) {
     double trunkThrownMs = 0;          // ...and the time of the run thrown away (the fold's trunk time includes it)
     if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = true;   // (an earlier seed's trunk of this fold overflowed: this one starts in the safe forms)
   trunkAgain:
+    TRUNK_TOMA_PASS = false; TRUNK_TOMA_PHASE = 0; TRUNK_TOMA_PLAN = TrunkTomaPlan{}; tci8::setPaused(false); geomEnter(t.n);
     fl90::pvRollReset();
     // (#875: an f16 pair ends at 65,504 where bf16 did not. Only a pair FOUND non-finite at the trunk's end, below, is run in f32:
     // the usual overflow is an accumulator's, which the FP32 forms cure at 16 bits, and an f32 trunk is ~1.8x one of those)
@@ -956,10 +957,16 @@ static int foldMain(int argc, char** argv) {
     cudaGraphExec_t trunkGraph = nullptr;
     cudaGraphExec_t trunkGraphA = nullptr;     // (q534 AF3_CAPSPLIT: the pass's first part, launched before trunkGraph)
     cudaGraphExec_t trunkGraphSpReuse = nullptr;   // (#1244: zero-launch reuse graph when AF3_FL_SP_SEL skips selector)
+    cudaGraphExec_t ttGraph[2] = { nullptr, nullptr };
+    bool ttSized[2] = { false, false };
     auto destroyTrunkGraphs = [&]() {
       if (trunkGraph)        { CK(cudaGraphExecDestroy(trunkGraph));        trunkGraph        = nullptr; }
       if (trunkGraphA)       { CK(cudaGraphExecDestroy(trunkGraphA));       trunkGraphA       = nullptr; }
       if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
+      for (int q = 0; q < 2; ++q) {
+        if (ttGraph[q]) { CK(cudaGraphExecDestroy(ttGraph[q])); ttGraph[q] = nullptr; }
+        ttSized[q] = false;
+      }
     };
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
@@ -1024,6 +1031,17 @@ static int foldMain(int argc, char** argv) {
     bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
+    TRUNK_TOMA_PASS = false;
+    TRUNK_TOMA_PHASE = 0;
+    TRUNK_TOMA_PLAN = TrunkTomaPlan{};
+    struct TrunkTomaReset {
+      int nOrig;
+      ~TrunkTomaReset() {
+        TRUNK_TOMA_PASS = false; TRUNK_TOMA_PHASE = 0; TRUNK_TOMA_PLAN = TrunkTomaPlan{};
+        tci8::setPaused(false);
+        if (GEOM_N != nOrig) geomEnter(nOrig);
+      }
+    } trunkTomaReset{ t.n };
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
     fl90::SPARSE_TRUNK_PASSES = 0; fl90::SPARSE_TRUNK_TOTAL = lastPass + 1; fl90::SPARSE_TRUNK_REASON = "none";
     // (--spatt is the one permission. --toma alone stays dense as before; --spatt --toma allows both on eligible shapes - what an
@@ -1333,15 +1351,41 @@ static int foldMain(int argc, char** argv) {
         }
       }
     }
+    const int ttCfgPasses = trunkTomaPassesEnv();
+    const int ttP0 = std::min(trunkTomaP0Env(), std::max(0, lastPass));
+    int ttP1 = (ttCfgPasses > 0) ? std::min(ttP0 + ttCfgPasses, lastPass) : ttP0;
+    const bool ttCanTry = (ttP1 > ttP0) && fast && !trunkRedo && !pvRedo && !sharded(t) &&
+                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lastPass > 0;
+    bool ttPlanBuilt = false;
+    auto maybeBuildTTPlan = [&](bool pairLive) {
+      if (ttPlanBuilt || !ttCanTry) return;
+      ttPlanBuilt = true;
+      prepareTomaCoccCtx(t.n);
+      prepareTrunkTomaPlan(t, TOMA_COCC_CTX.valid ? &TOMA_COCC_CTX.chainPct : nullptr,
+                           TOMA_COCC_CTX.valid ? TOMA_COCC_CTX.hasNA : batchHasNucleicAcid(), pairLive);
+      if (TRUNK_TOMA_PLAN.ready) {
+        if (TRUNK_TOMA_PLAN.effPasses >= 0) ttP1 = std::min(ttP0 + TRUNK_TOMA_PLAN.effPasses, lastPass);
+        if (ttP1 <= ttP0) { TRUNK_TOMA_PLAN.ready = false; return; }
+        if (ttP0 == 0 || ttP1 >= lastPass) tci8::disable();
+        else if (ttP0 == 1) tci8::setMeasPass(ttP1);
+      }
+    };
+    if (ttCanTry && ttP0 == 0) maybeBuildTTPlan(false);
     int spPassIdx = 0;
     // (claude, density gate, AF3_FL_SP_GATE=<pct>, default 75 for 8-bit jobs of 577..768 tokens under AF3_FL_SP_8_600, else 0 = off: a job whose first selection keeps at least that share of the key tiles pays
     // more for the sparse kernel than it saves, so its passes from 2 on run dense. Eight trunk slots, copied behind pass 0 and read at pass 2.)
     const int spGate = fl90::spGatePct(t.n, fp8TriHopper());
     bool spGateArmed = false, spGateDense = false;
+    int spGateCheckPass = -1;
+    bool spNeedResel = false;
+    std::string ttPassLog, spSelLog, spReuseLog, densePassLog;
+    auto appendPass = [](std::string& s, int p) { if (!s.empty()) s += ','; s += std::to_string(p); };
     for (int pass = 0; pass <= lastPass; ++pass) {
+      if (ttCanTry && !ttPlanBuilt && pass == ttP0) maybeBuildTTPlan(pass > 0);
       bool wantSpReuse = false;
       bool wantSpSel = true;
       int remSpSel = 0;
+      int remTTPhase = 0;
       int spHi = 0;
       {
         const auto cr = trunkCoarseRange();
@@ -1355,7 +1399,15 @@ static int foldMain(int argc, char** argv) {
         const int tkHiRaw = (tkr.first >= 0) ? tkr.second : cr.second;
         const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
-        const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
+        const bool wantTT = TRUNK_TOMA_PLAN.ready && pass >= ttP0 && pass < ttP1;
+        const int wantTTPh = (wantTT && TRUNK_TOMA_PLAN.staggerReady) ? ((pass - ttP0) & 1) : 0;
+        if (wantTT) {
+          for (int q = pass; q < ttP1; ++q) {
+            const int qPh = TRUNK_TOMA_PLAN.staggerReady ? ((q - ttP0) & 1) : 0;
+            if (qPh == wantTTPh) ++remTTPhase;
+          }
+        }
+        const bool wantTK = !wantTT && fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
         const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
@@ -1367,43 +1419,67 @@ static int foldMain(int argc, char** argv) {
             : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
         const int spGatePass = (spGate > 0 && lastPass >= 3 && fl90::spProbeEnv() && fl90::spReuse()) ? 1 : 2;     // (AF3_FL_SP_PROBE)
-        fl90::SP_PROBE_PASS = spGatePass == 1 && pass == 0;
-        if (pass == spGatePass && spGateArmed) {
+        fl90::SP_PROBE_PASS = !wantTT && spGatePass == 1 && pass == 0;
+        const int spGateEff = (spGateCheckPass >= 0) ? spGateCheckPass : spGatePass;
+        if (!wantTT && pass >= spGateEff && spGateArmed) {
           spGateArmed = false;
           const float kept = fl90::spGateKept(t.n);
           spGateDense = kept >= (float)spGate;
           if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) fprintf(stderr, "[FL_SP_GATE] n=%d first selection keeps %.1f pct -> %s\n", t.n, kept, spGateDense ? "dense" : "sparse");
         }
-        const bool wantSp = spEligible && !wantTK && !(pass >= spGatePass && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+        const bool wantSp = spEligible && !wantTK && !wantTT && !(pass >= spGateEff && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper(), t.n);
-        wantSpSel = !wantSpReuse || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
+        wantSpSel = !wantSpReuse || spNeedResel || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
+        if (wantSp && wantSpSel) spNeedResel = false;
         if (wantSpReuse && wantSpSel) {
           for (int q = pass, idx = spPassIdx; q < spHi; ++q, ++idx)
-            if ((spSelMask >> std::min(idx, 31)) & 1u) ++remSpSel;
+            if ((q == pass) || (((spSelMask >> std::min(idx, 31)) & 1u) != 0u)) ++remSpSel;
         }
         fl90::SPARSE_SELECT_PASS = wantSpSel;
         fl90::SP_REM_SEL = (wantSpReuse && wantSpSel) ? remSpSel : 0;     // (fable #1269)
+        if (trunkTomaTraceOn()) {
+          if (wantTT) appendPass(ttPassLog, pass);
+          else if (wantSp && wantSpSel) appendPass(spSelLog, pass);
+          else if (wantSp) appendPass(spReuseLog, pass);
+          else appendPass(densePassLog, pass);
+        }
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
-        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS) {
+          TRUNK_TOMA_PASS = wantTT;
+          TRUNK_TOMA_PHASE = wantTTPh;
+          tci8::setPaused(wantTT);
+        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS ||
+                   wantTT != TRUNK_TOMA_PASS || (wantTT && wantTTPh != TRUNK_TOMA_PHASE)) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
             destroyTrunkGraphs();
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; TRUNK_TOMA_PASS = false; TRUNK_TOMA_PHASE = 0; tci8::setPaused(false); goto trunkAgain;
           }
-          destroyTrunkGraphs();
           const bool prevSp = fl90::SPARSE_PASS;
+          const bool prevTT = TRUNK_TOMA_PASS;
+          const int prevTTPh = TRUNK_TOMA_PHASE;
+          const bool ttPhaseOnlyFlip = (prevTT && wantTT && prevTTPh != wantTTPh && wantC == lfmath::TRUNK_COARSE && wantTK == fl90::TRI_KEY_PASS && wantSp == fl90::SPARSE_PASS);
+          if (!ttPhaseOnlyFlip) destroyTrunkGraphs();
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
-          if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+          TRUNK_TOMA_PASS = wantTT;
+          TRUNK_TOMA_PHASE = wantTTPh;
+          tci8::setPaused(wantTT);
+          if (prevTT != wantTT) {
+            recycledEagerly = false;
+            if (prevTT && !wantTT) { fl90::spFoldReset(); spNeedResel = true; }
+            geomEnter(t.n);
+          } else if (ttPhaseOnlyFlip) {
+            geomEnter(t.n);
+          } else if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
           } else if (fp8TriHopper() || trunkCoarseWeightsDiffer() || (wantSp && !prevSp)) {
             recycledEagerly = false;
@@ -1463,6 +1539,9 @@ static int foldMain(int argc, char** argv) {
         if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
         if (spGate > 0 && fl90::SPARSE_PASS && lastPass >= 3) spGateArmed = fl90::spGateCopy(t.n);
         if (fl90::SPARSE_PASS) ++spPassIdx;
+        if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
+          fprintf(stderr, "[TRUNK_TOMA_PASS] pass=0 tt=0 ph=0 nm=%d mode=eager capSplit=0 tci8_paused=0\n", t.n);
+        }
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -1473,29 +1552,46 @@ static int foldMain(int argc, char** argv) {
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
-      const bool useReuseGraph = wantSpReuse && !wantSpSel;
-      cudaGraphExec_t& activeGraph = useReuseGraph ? trunkGraphSpReuse : trunkGraph;
+      const bool useTTGraph = TRUNK_TOMA_PASS;
+      const int ttSlot = TRUNK_TOMA_PHASE & 1;
+      // Only capture/replay a coarse TT graph when every coarse pass shares one nm (different staggered nm0 != nm1
+      // alias padded pair/triangle scratch planes whose tail zeroing happens host-side on geomEnter/zeroedGt).
+      const bool ttCanGraph = !TRUNK_TOMA_PLAN.staggerReady || (TRUNK_TOMA_PLAN.ph[0].nm == TRUNK_TOMA_PLAN.ph[1].nm);
+      const bool useReuseGraph = !useTTGraph && wantSpReuse && !wantSpSel;
+      cudaGraphExec_t& activeGraph = useTTGraph ? ttGraph[ttSlot] : (useReuseGraph ? trunkGraphSpReuse : trunkGraph);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (skipLateGraph || !(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
-          // (fable #727, AF3_TC_I8: pass 1 measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and pass 2 -
+          // (fable #727, AF3_TC_I8: pass measPass measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and measPass+1 -
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
-          (!activeGraph && pass == 1 && tci8::measuring()) ||
-          (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
-          (fl90::spNrLastEnv(fp8TriHopper()) > 0 && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
-          (!fp8TriHopper() && fl90::spLate16Env() == 3 && t.n >= fl90::spLate16MinNEnv() && wantSpReuse && wantSpSel) ||
-          (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
+          (!activeGraph && pass == tci8::measPass() && tci8::measuring()) ||
+          (!activeGraph && useTTGraph && (!ttCanGraph || !ttSized[ttSlot] || remTTPhase <= 1)) ||
+          (!activeGraph && !useTTGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
+          (!useTTGraph && fl90::spNrLastEnv(fp8TriHopper()) > 0 && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
+          (!useTTGraph && !fp8TriHopper() && fl90::spLate16Env() == 3 && t.n >= fl90::spLate16MinNEnv() && wantSpReuse && wantSpSel) ||
+          (!activeGraph && !useTTGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
-          (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
-        SCRATCH_ASKED.clear();
-        recyclePass(); recycledEagerly = true;
+          (!activeGraph && ((!useTTGraph && !recycledEagerly) || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
+        if (!useTTGraph || (!ttSized[0] && !ttSized[1])) SCRATCH_ASKED.clear();
+        if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
+          const int curNm = useTTGraph ? TRUNK_TOMA_PLAN.ph[ttSlot].nm : t.n;
+          fprintf(stderr, "[TRUNK_TOMA_PASS] pass=%d tt=%d ph=%d nm=%d mode=eager capSplit=0 tci8_paused=%d\n",
+                  pass, (int)useTTGraph, ttSlot, curNm, (int)tci8::st().paused);
+        }
+        recyclePass();
+        if (useTTGraph) ttSized[ttSlot] = true; else recycledEagerly = true;
         // (Fable, y663 kras5 16a2: a job can hit in pass 1 too, after the safe pass 0; found here, not after the last pass)
         if (pass == 1 && pass < lastPass && earlyLook && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
         if (rollLook && pass >= 2 && skipLateGraph) fl90::pvRollArm(pass);
+        if (spPassIdx == 0 && spGate > 0 && fl90::SPARSE_PASS && (lastPass - pass) >= 3) {
+          spGateArmed = fl90::spGateCopy(t.n);
+          spGateCheckPass = pass + 2;
+        }
         if (fl90::SPARSE_PASS) ++spPassIdx;
         afterPass(pass); if (converged(pass)) break; continue;
       }
       bool justCaptured = false;
+      int usedCapSplit = 0;
       if (!activeGraph) {
         // (default: short folds only - q534 / q535, C189 GH200 R10, bytes equal everywhere: 200 8a2 trunk -2.4 ms, 160 -3.0, 200 16a2
         // and 400 / 600 level, 1400 8a2 -1.9, 1400 16a2 +5.3 (4/4): the pass's GPU work hides the capture there. AF3_CAPSPLIT=k forces
@@ -1504,22 +1600,23 @@ static int foldMain(int argc, char** argv) {
         // (ChatGPT: part A's exec stays live while part B instantiates, so near the card's limit A could fit and A + B not - and
         // half a pass cannot be redone. The split is taken only with 1 GiB free; the whole-pass graph keeps its eager fallback)
         const int capSplit = [&] {
-          if (useReuseGraph) return 0;
+          if (useReuseGraph || useTTGraph) return 0;
           const int k = capSplitEnv >= 0 ? capSplitEnv : t.n <= 320 ? 24 : 0;
           if (k <= 0) return 0;
           size_t fr = 0, tot = 0;
           return cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= ((size_t)1 << 30) ? k : 0;
         }();
+        usedCapSplit = capSplit;
         cudaGraph_t g;
         CAP_SPLIT_AT = shardGraph ? -1 : capSplit; CAP_SPLIT_CNT = 0; CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = false;
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));
         CAP_SPLIT_AT = -1;
-        if (!useReuseGraph) trunkGraphA = CAP_SPLIT_A;
+        if (!useReuseGraph && !useTTGraph) trunkGraphA = CAP_SPLIT_A;
         const cudaError_t made = CAP_SPLIT_FAIL ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&activeGraph, g, 0);
         CK(cudaGraphDestroy(g));
-        if (made == cudaErrorMemoryAllocation && !useReuseGraph && trunkGraphA) {     // (q534: part A already ran - cannot redo half a pass)
+        if (made == cudaErrorMemoryAllocation && !useReuseGraph && !useTTGraph && trunkGraphA) {     // (q534: part A already ran - cannot redo half a pass)
           fprintf(stderr, "AF3_CAPSPLIT: part B of the trunk graph did not fit\n"); lfExit(1);
         }
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
@@ -1536,7 +1633,7 @@ static int foldMain(int argc, char** argv) {
         destroyTrunkGraphs();
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
-        lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; TRUNK_TOMA_PASS = false; TRUNK_TOMA_PHASE = 0; tci8::setPaused(false); goto trunkAgain;
       }
       if (rollLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {   // (#836: a later pass overflowed)
         CK(cudaDeviceSynchronize());
@@ -1544,9 +1641,15 @@ static int foldMain(int argc, char** argv) {
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
         startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-        lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; TRUNK_TOMA_PASS = false; TRUNK_TOMA_PHASE = 0; tci8::setPaused(false); goto trunkAgain;
       }
-      if (!useReuseGraph && trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
+      if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
+        const int curNm = useTTGraph ? TRUNK_TOMA_PLAN.ph[ttSlot].nm : t.n;
+        const bool hasSplitA = (!useReuseGraph && !useTTGraph && trunkGraphA != nullptr);
+        fprintf(stderr, "[TRUNK_TOMA_PASS] pass=%d tt=%d ph=%d nm=%d mode=%s capSplit=%d hasA=%d tci8_paused=%d\n",
+                pass, (int)useTTGraph, ttSlot, curNm, justCaptured ? "capture" : "replay", usedCapSplit, (int)hasSplitA, (int)tci8::st().paused);
+      }
+      if (!useReuseGraph && !useTTGraph && trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(activeGraph, STREAM));
       if (rollLook) fl90::pvRollArm(pass);
       if (fl90::SPARSE_PASS) ++spPassIdx;
@@ -1555,6 +1658,17 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
     fl90::SPARSE_PASS = false;
+    TRUNK_TOMA_PASS = false;
+    TRUNK_TOMA_PHASE = 0;
+    tci8::setPaused(false);
+    if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
+      fprintf(stderr, "[TRUNK_TOMA_SUMMARY] n=%d nm=%d/%d pick=%d ready=%d reason=%s anchors=%d nProtEnt=%d nProtCh=%d tt=[%s] sp_sel=[%s] sp_reuse=[%s] dense=[%s]\n",
+              t.n, TRUNK_TOMA_PLAN.ph[0].nm, TRUNK_TOMA_PLAN.staggerReady ? TRUNK_TOMA_PLAN.ph[1].nm : TRUNK_TOMA_PLAN.ph[0].nm,
+              TRUNK_TOMA_PLAN.pickMode, (int)TRUNK_TOMA_PLAN.ready, TRUNK_TOMA_PLAN.reason.c_str(), TRUNK_TOMA_PLAN.nAnchors,
+              TRUNK_TOMA_PLAN.nProtEnt, TRUNK_TOMA_PLAN.nProtChains,
+              ttPassLog.c_str(), spSelLog.c_str(), spReuseLog.c_str(), densePassLog.c_str());
+    }
+    TRUNK_TOMA_PLAN = TrunkTomaPlan{};
     fl90::SPARSE_TRUNK_PASSES = spPassIdx;
     fl90::SPARSE_TRUNK_TOTAL = lastPass + 1;
     if (spPassIdx > 0) fl90::SPARSE_TRUNK_REASON = "active";
@@ -2084,7 +2198,7 @@ static int foldMain(int argc, char** argv) {
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
     if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
-      releaseScratch({ "pre.", "toma.", "toma2.", "atoma." });
+      releaseScratch({ "pre.", "toma.", "toma2.", "atoma.", "tt." });
       df.preSingle = df.preSnProj = nullptr;
     } else if (df.preSingle) {
       df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)

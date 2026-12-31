@@ -2998,6 +2998,10 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
       if (jA < p.n) mA = p.mask[(size_t)rowI * p.n + jA];
       if (jB < p.n) mB = p.mask[(size_t)rowI * p.n + jB];
     }
+    if (p.multSqrt) {
+      if (jA < p.n) mA *= __ldg(p.multSqrt + jA);
+      if (jB < p.n) mB *= __ldg(p.multSqrt + jB);
+    }
     const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
     uint32_t dK[4] = {0u, 0u, 0u, 0u};
     if constexpr (I8) {
@@ -5236,7 +5240,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                 pt.mb     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
                 pt.maEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.a8, { (uint64_t)Lp, (uint64_t)n, (uint64_t)C }, { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
                 pt.mbEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)n, (uint64_t)C }, { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.multSqrt = TOMA_MULT_SQRT; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
                 pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
                 pt.pvOvf = fl90::pvOvfPtr(); pt.xProp = q.xProp; pt.pOutProp = goutL2Prop(1);
                 pt.n = q.n; pt.a0 = q.a0; pt.tilesRow = q.tilesRow; pt.tiles = q.tiles; pt.pairs = q.pairs; pt.narrow = q.narrow;
@@ -5308,7 +5312,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                                      { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
               pt.mbEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)n, (uint64_t)C },
                                      { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-              pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+              pt.mask = FUSE_TIN8.mask; pt.multSqrt = TOMA_MULT_SQRT; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
               pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
               pt.Lp = Lp;
               pt.pvOvf = fl90::pvOvfPtr();
@@ -5514,7 +5518,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                 pt.mwtin = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.win8, { (uint64_t)C, 512, 1 }, { (uint64_t)C, (uint64_t)512 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
                 pt.ma    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.a8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
                 pt.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
-                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.multSqrt = TOMA_MULT_SQRT; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
                 pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
                 pt.pvOvf = fl90::pvOvfPtr(); pt.xProp = q.xProp; pt.pOutProp = goutL2Prop(1);
                 pt.n = q.n; pt.a0 = q.a0; pt.tilesRow = q.tilesRow; pt.tiles = q.tiles; pt.pairs = q.pairs; pt.narrow = q.narrow;
@@ -5580,7 +5584,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                                  { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
               pt.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C },
                                  { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
-              pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+              pt.mask = FUSE_TIN8.mask; pt.multSqrt = TOMA_MULT_SQRT; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
               pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
               pt.Lp = Lp;
               pt.pvOvf = fl90::pvOvfPtr();
@@ -5643,7 +5647,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
           fl90::GATE_OUT.out8 = false;
         }
-        const bool gtTin16Ready = FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.is16 && tr && q0 == 0 && rows == (size_t)n * n &&
+        const bool gtTin16Ready = FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.is16 && !TOMA_MULT_SQRT && tr && q0 == 0 && rows == (size_t)n * n &&
             FUSE_TIN8.L == n && FUSE_TIN8.win16 && FUSE_TIN8.a16 && FUSE_TIN8.b16 &&
             lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         auto launchTin16 = [&](bool isBoth) {

@@ -49,6 +49,7 @@ struct Params {
   CUtensorMap mt;            // the gate f16 [Lp][Lp][C]: dims {C, Lp, Lp}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle (unused when !GATE)
   CUtensorMap mw;            // the weights K-major f16 [640 or 512 (n)][C (k)]: dims {C, 640|512, 1}, box {64, 128, 1}, 128B swizzle
   const float* gamma; const float* beta; const float* mask;
+  const float* multSqrt = nullptr;
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;           // (opus: the 16-bit planes' gated product in packed bf16x2 - AF3_TIN_PK, default on)
@@ -360,6 +361,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     } else if (row < p.L) {
       if (jA < p.L) mA = p.mask[p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA];
       if (jB < p.L) mB = p.mask[p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB];
+    }
+    if (p.multSqrt) {
+      if (jA < p.L) mA *= __ldg(p.multSqrt + jA);
+      if (jB < p.L) mB *= __ldg(p.multSqrt + jB);
     }
     float accP[64], accG[64];          // (each product's first step overwrites them: mmaRS0)
     barWait(full + s, (k / NST) & 1);
@@ -1426,7 +1431,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                     tinN64pp ? (useHalfG16 ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : packed4iFolded64(Wp, Wgate, lnScale, lnOffset))
                              : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.multSqrt = TOMA_MULT_SQRT; p.bias = nullptr; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
@@ -1778,7 +1783,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.multSqrt = TOMA_MULT_SQRT; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
   p.pk = tinFast;
   static const int erotEnv8 = getenv("AF3_TIN_EROT") ? atoi(getenv("AF3_TIN_EROT")) : 1;

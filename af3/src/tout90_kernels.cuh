@@ -4782,6 +4782,10 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
     if (colJ < p.L) {
       if (iA < p.L) mkA = p.mask ? p.mask[(size_t)iA * p.L + colJ] : 1.f;
       if (iB < p.L) mkB = p.mask ? p.mask[(size_t)iB * p.L + colJ] : 1.f;
+      if (p.multSqrt) {
+        if (iA < p.L) mkA *= __ldg(p.multSqrt + iA);
+        if (iB < p.L) mkB *= __ldg(p.multSqrt + iB);
+      }
     }
 
     if (k == 0) barWait(wBarIn, 0);
@@ -5276,8 +5280,9 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
       }
 
       const int jA = j0 + 16 * wiw + g, jB = jA + 8;
-      const float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
-      const float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
+      float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
+      float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
+      if (p.multSqrt) { if (jA < p.L) mA *= __ldg(p.multSqrt + jA); if (jB < p.L) mB *= __ldg(p.multSqrt + jB); }
 
       auto planes64H = [&](auto pcTag, uint32_t (&hacc)[16]) {
         constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
@@ -5646,8 +5651,9 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
         fenceR4(pOrig[ks]);
       }
       const int jA = j0 + 16 * wiw + g, jB = jA + 8;
-      const float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
-      const float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
+      float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
+      float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
+      if (p.multSqrt) { if (jA < p.L) mA *= __ldg(p.multSqrt + jA); if (jB < p.L) mB *= __ldg(p.multSqrt + jB); }
       auto planes64H = [&](auto pcTag, uint32_t (&hacc)[16]) {
         constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
         tt16FenceR16(hacc);
@@ -6100,6 +6106,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8(const __grid_con
     float mA = 0.f, mB = 0.f;
     if (!p.mask) { mA = (i < p.L && jA < p.L) ? 1.f : 0.f; mB = (i < p.L && jB < p.L) ? 1.f : 0.f; }
     else if (i < p.L) { if (jA < p.L) mA = p.mask[(size_t)jA * p.L + i]; if (jB < p.L) mB = p.mask[(size_t)jB * p.L + i]; }
+    if (p.multSqrt) { if (jA < p.L) mA *= __ldg(p.multSqrt + jA); if (jB < p.L) mB *= __ldg(p.multSqrt + jB); }
 
     if (k == 0) barWait(wBarIn, 0);
 
@@ -6468,6 +6475,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_co
     float mA = 0.f, mB = 0.f;
     if (!p.mask) { mA = (i < p.L && jA < p.L) ? 1.f : 0.f; mB = (i < p.L && jB < p.L) ? 1.f : 0.f; }
     else if (i < p.L) { if (jA < p.L) mA = p.mask[(size_t)jA * p.L + i]; if (jB < p.L) mB = p.mask[(size_t)jB * p.L + i]; }
+    if (p.multSqrt) { if (jA < p.L) mA *= __ldg(p.multSqrt + jA); if (jB < p.L) mB *= __ldg(p.multSqrt + jB); }
     const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
     // (claude #730: dithered rounding. dK[m] = d - 126.4375 in both halves (A plane, B plane), d uniform in [-.5, .5], drawn once a step
     //  for the four channel groups: ten bits read as the half 1024 + r, one FMA; the mean of d is 0 after the half rounding)

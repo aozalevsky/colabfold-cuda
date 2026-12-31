@@ -147,7 +147,7 @@ struct ParamsTE : ParamsT {
 };
 struct ParamsTTin8 : ParamsT {
   CUtensorMap mwtin, ma, mb;
-  const float *mask = nullptr, *i8A = nullptr, *i8B = nullptr;
+  const float *mask = nullptr, *multSqrt = nullptr, *i8A = nullptr, *i8B = nullptr;
   const uint4* lnhW = nullptr;
   float* lnhOut = nullptr;
   long long lnhStride = 0;

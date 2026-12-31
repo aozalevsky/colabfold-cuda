@@ -223,7 +223,7 @@ static_assert(LayTT16::SMEM <= 232448, "toutgTin90K16 shared memory");
 
 struct ParamsTT16 {
   CUtensorMap mprod, mprodE, mp, mpE, mwo, mwg, mwin, ma, mb, maE, mbE;
-  const float *gc, *bc, *gi, *bi, *g_in, *b_in, *mask;
+  const float *gc, *bc, *gi, *bi, *g_in, *b_in, *mask, *multSqrt;
   const uint8_t* prodPtr;
   uint16_t *a, *b;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
@@ -246,7 +246,7 @@ static_assert(LayTT16_3::SMEM <= 232448, "toutgTin90K16_3WG shared memory");
 
 struct ParamsTT16_3 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
-  const float *ob, *gb, *mask;
+  const float *ob, *gb, *mask, *multSqrt;
   int L, Lp, tilesRow, tiles;
   uint8_t ptrimBits = 0;     // (#1171: 16a2 PTRIM16 1-AND dropped-bit count 3..6)
 };
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 // ---- (16a2 pb8): sibling 3-WG fused toutg+tin kernel (separate ParamsTT16P8 struct) ----
 struct ParamsTT16P8 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
-  const float *ob, *gb, *mask, *dEpsScaled;
+  const float *ob, *gb, *mask, *multSqrt, *dEpsScaled;
   float* dAmax;
   int L, Lp, tilesRow, tiles;
   uint8_t ptrimBits = 0;
@@ -294,7 +294,7 @@ struct ParamsTT8 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
   float* dAmax = nullptr;
   const float* dEpsScaled = nullptr;
-  const float *ob, *gb, *mask;
+  const float *ob, *gb, *mask, *multSqrt;
   int L, Lp, tilesRow, tiles;
   uint32_t e8kg; float e8io;
   const float *i8A = nullptr, *i8B = nullptr, *i8D = nullptr;      // (#727)

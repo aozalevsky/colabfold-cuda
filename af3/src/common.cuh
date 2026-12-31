@@ -3429,6 +3429,75 @@ inline int confTomaGroupFor(int n) {
   if (g <= 1 || getenv("AF3_CONF_TOMA")) return g;
   return n >= 577 ? 3 : 2;
 }
+// Measure-preserving ToMA multiplicity weights (non-null ONLY inside merged Pairformer / Confidence blocks).
+// Exact equivalence for piecewise-constant groups of size gl[k]:
+//   - TriOut / TriIn: multiply both contraction legs at index k by sqrt(gl[k]) -> sum_k gl[k] * a_k * b_k
+//   - TriAttn (GridRow / GridCol): add +log2(gl[k]) to base-2 key bias
+//   - SingleAttn: add +ln(gl[k]) to natural-log key pair logits
+inline LF_TLS const float* TOMA_MULT_SQRT = nullptr;
+inline LF_TLS const float* TOMA_MULT_LOG2 = nullptr;
+inline LF_TLS const float* TOMA_MULT_LN   = nullptr;
+struct TomaMultScope {
+  const float *s0, *l20, *ln0;
+  TomaMultScope(const float* s, const float* l2, const float* ln)
+      : s0(TOMA_MULT_SQRT), l20(TOMA_MULT_LOG2), ln0(TOMA_MULT_LN) {
+    TOMA_MULT_SQRT = s; TOMA_MULT_LOG2 = l2; TOMA_MULT_LN = ln;
+  }
+  ~TomaMultScope() { TOMA_MULT_SQRT = s0; TOMA_MULT_LOG2 = l20; TOMA_MULT_LN = ln0; }
+};
+__global__ void tomaBuildMultWeightsK(const int* __restrict__ gl, float* __restrict__ multSqrt,
+                                      float* __restrict__ multLog2, float* __restrict__ multLn, int nm) {
+  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (k >= nm) return;
+  const float g = fmaxf(1.f, (float)gl[k]);
+  multSqrt[k] = sqrtf(g);
+  multLog2[k] = log2f(g);
+  multLn[k]   = logf(g);
+}
+__global__ void tomaAddGridBiasHalfK(half* __restrict__ bias, const float* __restrict__ multLog2,
+                                     int heads, int n, int stride, bool biasTrans) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t nn = (size_t)n * n;
+  if (idx >= (size_t)heads * nn) return;
+  const int h = (int)(idx / nn);
+  const size_t rem = idx - (size_t)h * nn;
+  const int r = (int)(rem / (size_t)n);
+  const int c = (int)(rem - (size_t)r * n);
+  // Normal layout: [h][q=r][k=c] -> key is c; Transposed (V8T_BIAST / BIAST16): [h][k=r][q=c] -> key is r.
+  const float d = multLog2[biasTrans ? r : c];
+  if (d == 0.f) return;
+  const size_t off = ((size_t)h * n + r) * stride + c;
+  bias[off] = __float2half(__half2float(bias[off]) + d);
+}
+__global__ void tomaAddSingleBiasHalfK(half* __restrict__ pl, const float* __restrict__ multLn,
+                                       int heads, int n, size_t plHead) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t nn = (size_t)n * n;
+  if (idx >= (size_t)heads * nn) return;
+  const int h = (int)(idx / nn);
+  const size_t rem = idx - (size_t)h * nn;
+  const int q = (int)(rem / (size_t)n);
+  const int k = (int)(rem - (size_t)q * n);
+  const float d = multLn[k];
+  if (d == 0.f) return;
+  const int plP = stPlPitch((long long)plHead, n);
+  const size_t off = (size_t)h * plHead + (size_t)q * plP + k;
+  pl[off] = __float2half(__half2float(pl[off]) + d);
+}
+__global__ void tomaAddSingleBiasF32K(float* __restrict__ pl, const float* __restrict__ multLn,
+                                      int heads, int n, size_t plHead) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t nn = (size_t)n * n;
+  if (idx >= (size_t)heads * nn) return;
+  const int h = (int)(idx / nn);
+  const size_t rem = idx - (size_t)h * nn;
+  const int q = (int)(rem / (size_t)n);
+  const int k = (int)(rem - (size_t)q * n);
+  const float d = multLn[k];
+  if (d == 0.f) return;
+  const int plP = stPlPitch((long long)plHead, n);
+  pl[(size_t)h * plHead + (size_t)q * plP + k] += d;
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

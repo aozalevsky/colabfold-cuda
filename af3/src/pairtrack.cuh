@@ -1393,7 +1393,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (skipGtTin8 && tin90::LNH.want) tin90::lnhStandalone();
         // (fable #727: tin90::run sits in the condition below, so its int8 writer is armed here, on the site's predicate; the
         // block checks it against p8Slot's. I8OUT is cleared on both ways out)
-        const int i8Early = (C == 128 && tci8::foldOn()) ? triP8Slot(pre, outgoing) : -1;
+        const int i8Early = (C == 128 && tci8::foldOn() && !TOMA_MULT_SQRT) ? triP8Slot(pre, outgoing) : -1;
         tin90::I8OUT = {};
         if (tci8::site(i8Early) && !skipTin8 && !tci8::convOnly()) { tin90::I8OUT.a = tci8::scaleA(i8Early); tin90::I8OUT.b = tci8::scaleB(i8Early); }
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
@@ -2593,7 +2593,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))) ||
               (!fp8TriHopper() && rcRow));
         }
-        if (fork8 && rcRow && whole && fusedRowGin && !f8 && fl90::GATE_OUT.out8Want &&
+        if (TOMA_MULT_LOG2 && r0 == (size_t)glo) {
+          const bool biasTrans = (fl90::V8T_BIAST && fl90::V8T_BUF != nullptr) || fl90::BIAST16;
+          tomaAddGridBiasHalfK<<<blocks((size_t)heads * n * n), 256, 0, STREAM>>>(
+              bias, TOMA_MULT_LOG2, heads, n, stride, biasTrans);
+        }
+        if (fork8 && !TOMA_MULT_LOG2 && rcRow && whole && fusedRowGin && !f8 && fl90::GATE_OUT.out8Want &&
             fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && fl90::compactQEnv() >= 2)
           fl90::RC8_FORK8 = fork8;
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
@@ -2758,6 +2763,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (!made) {
       linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
       if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
+    }
+    if constexpr (std::is_same_v<T, half>) {
+      if (TOMA_MULT_LOG2 && r0 == (size_t)glo) {
+        const bool biasTrans = (fl90::V8T_BIAST && fl90::V8T_BUF != nullptr) || fl90::BIAST16;
+        tomaAddGridBiasHalfK<<<blocks((size_t)heads * n * n), 256, 0, STREAM>>>(
+            bias, TOMA_MULT_LOG2, heads, n, stride, biasTrans);
+      }
     }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
@@ -3240,7 +3252,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             gout90::FUSE_TIN8 = ft;
           }
         }
-      } else if (!fp8TriHopper() && !fp8Tensor() && gout90::gtTin16EnvOn(n) &&
+      } else if (!fp8TriHopper() && !fp8Tensor() && !TOMA_MULT_SQRT && gout90::gtTin16EnvOn(n) &&
                  (gout90::FUSE_GIN.done || gout90::ROWCOL.have) && !nextOutPre.empty() &&
                  gout90::FUSE_TRANS.want && gout90::canFuseTin16(n) &&
                  !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&

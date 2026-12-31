@@ -77,7 +77,7 @@ struct ParamsGT3TinB8 {
   CUtensorMap mwtin, ma, mb;
   CUtensorMap mxEdge, mpEdge, m2Edge, maEdge, mbEdge;
   const float *gmT, *btT;
-  const float *mask, *i8A, *i8B;
+  const float *mask, *multSqrt, *i8A, *i8B;
   const uint4 *lnhW;
   float *lnhOut;
   unsigned *pvOvf;
@@ -3114,6 +3114,12 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
       if (jA < p.n) mA = p.mask[(size_t)rowI * p.n + jA];
       if (jB < p.n) mB = p.mask[(size_t)rowI * p.n + jB];
     }
+    if constexpr (!KDA_OPT) {
+      if (p.multSqrt) {
+        if (jA < p.n) mA *= __ldg(p.multSqrt + jA);
+        if (jB < p.n) mB *= __ldg(p.multSqrt + jB);
+      }
+    }
     const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
     uint32_t dK[4] = {0u, 0u, 0u, 0u};
     const uint32_t i8SL   = (p.i8t == 2) ? 0x5bc05bc0u : (p.i8t == 3) ? 0x5b805b80u : (p.i8t == 4) ? 0x5b005b00u : 0x5be75be7u;
@@ -4082,7 +4088,7 @@ RC8_LINK void launch_goutTrans3K8Both(const ParamsGT3B8& p, bool edge, int sms, 
 RC8_LINK void launch_goutTrans3TinE8KBoth(const ParamsGT3TinB8& p, bool useI8, bool edge, int sms, cudaStream_t stream, bool pdl) {
   // AF3_RC8_GTT_OPT: 1 (default) = #1817 KDA 4-group pipeline for p.n >= 640, 2 = #1817 all lengths, 3 = #1763 Opt, 0 = stock.
   static const int gttOpt = getenv("AF3_RC8_GTT_OPT") ? atoi(getenv("AF3_RC8_GTT_OPT")) : 1;
-  const int mode = (gttOpt == 3) ? 1 : (((gttOpt == 2) || (gttOpt == 1 && p.n >= 640)) ? 2 : 0);
+  const int mode = p.multSqrt ? 0 : ((gttOpt == 3) ? 1 : (((gttOpt == 2) || (gttOpt == 1 && p.n >= 640)) ? 2 : 0));
   const unsigned grid = (unsigned)(p.pairs < sms ? p.pairs : sms);
   constexpr size_t SM = (size_t)detail::LayGT3TinB8::SMEM;
   auto go = [&](auto iTag, auto eTag, auto mTag) {

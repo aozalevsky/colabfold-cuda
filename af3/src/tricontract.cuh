@@ -553,7 +553,7 @@ __global__ void triP8UpdateScalesK(const float* __restrict__ dAmax, float* __res
   dScale[i] = s;
   dEpsScaled[i] = 1e-5f * s * s;
 }
-namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n); inline void endFold(); inline void flushScales(); }      // (fable #727, below)
+namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n); inline void endFold(); inline void flushScales(); inline int measPass(); }      // (fable #727, below)
 struct TriP8State {
   static constexpr int MAX_SLOTS = 128;
   float* dAmax = nullptr;
@@ -609,7 +609,7 @@ inline void triP8OnPass(int pass) {
   st.pass = pass;
   const int mode = triP8Mode();
   if (mode <= 0 || !st.inTrunk || !st.dAmax) return;
-  if (pass == 2) tci8::flushScales();     // (before the pass is captured)
+  if (pass == tci8::measPass() + 1) tci8::flushScales();     // (before the pass is captured)
   if (pass == 1) {
     triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 64.f);
   } else if (pass >= 2 && mode == 1) {
@@ -757,7 +757,8 @@ struct State {
   float *scA = nullptr, *scB = nullptr, *rD = nullptr;     // [S][CH]
   float* alphaLt = nullptr;                                 // [S], then one zero (the library's beta)
   uint32_t* mx = nullptr;                                   // [S][3][CH]: largest e4m3 magnitude byte of plane A, B, D in pass 1
-  bool fold = false, planOk[S] = {}, measured[S] = {};
+  bool fold = false, paused = false, planOk[S] = {}, measured[S] = {};
+  int measPass = 1;
   bool planesS8[S] = {};                                    // (this pass: the previous site's kernel wrote this site's planes as int8)
   bool kernOk[S] = {};                                      // (pass 1: this site's writer and reader took the forms that have int8 instances)
   SiteBits pend = {}; int pendN = 0; float pendAlpha = 0.f;  // (measured in pass 1, scales not computed yet: flushScales)
@@ -775,7 +776,7 @@ inline void ensure() {
 inline void beginFold(bool inTrunk, int lastPass, int n) {
   auto& s = st();
   for (int i = 0; i < S; ++i) { s.planOk[i] = false; s.measured[i] = false; s.planesS8[i] = false; s.kernOk[i] = false; }
-  s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0;
+  s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0; s.paused = false; s.measPass = 1;
   // (the frozen site scale: rangeD is in its units. A fold of fewer than three passes has no int8 pass: it keeps today's capture)
   s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= 2 && n >= minN();     // (below minN nothing is allocated or armed)
   if (s.fold) ensure();
@@ -786,8 +787,12 @@ inline void endFold() {
   if (say && s.fold) fprintf(stderr, "tci8: %ld int8 contraction launches from the host (a captured pass counts once), %ld sites measured\n", s.calls, s.sites);
   s.fold = false;
 }
-// (af3.cu: pass 1 runs eagerly and measures, the captured pass is pass 2)
-inline bool foldOn() { return st().fold && triP8().inTrunk; }
+inline void setPaused(bool p) { st().paused = p; }
+inline void setMeasPass(int p) { st().measPass = std::max(1, p); }
+inline int measPass() { return st().measPass; }
+inline void disable() { st().fold = false; st().paused = false; }
+// (af3.cu: pass measPass runs eagerly and measures, the captured pass is measPass + 1)
+inline bool foldOn() { return st().fold && !st().paused && triP8().inTrunk; }
 // (pass 1 runs eagerly only when pass 0 found a plan for some site: a fold with none keeps today's capture at pass 1)
 inline bool measuring() {
   if (!foldOn()) return false;
@@ -799,12 +804,12 @@ inline bool measuring() {
 // found the plan, pass 1 measured it, and pass 1's writer and reader went through the forms that hold int8 instances (learn) -
 // so no conversion pass runs outside AF3_TC_I8_CONV=1, and a width whose kernels take another form keeps e4m3.
 inline bool base(int slot) {
-  return slot >= 0 && slot < S && foldOn() && triP8().pass >= 2 && triP8().pass0Ran[slot] && st().planOk[slot] && st().measured[slot] &&
+  return slot >= 0 && slot < S && foldOn() && triP8().pass > st().measPass && triP8().pass0Ran[slot] && st().planOk[slot] && st().measured[slot] &&
          (convOnly() || st().kernOk[slot]);
 }
 inline bool site(int slot) { return base(slot) && base(slot ^ 1); }
 inline void learn(int slot, bool writerAble, bool readerAble) {
-  if (slot >= 0 && slot < S && foldOn() && triP8().pass == 1) st().kernOk[slot] = writerAble && readerAble;
+  if (slot >= 0 && slot < S && foldOn() && triP8().pass == st().measPass) st().kernOk[slot] = writerAble && readerAble;
 }
 inline void gavePlanes(int slot) { if (slot >= 0 && slot < S) st().planesS8[slot] = true; }
 inline bool takePlanes(int slot) { if (slot < 0 || slot >= S) return false; const bool v = st().planesS8[slot]; st().planesS8[slot] = false; return v; }
@@ -1081,7 +1086,7 @@ inline void flushScales() {
 }
 inline void measure(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* d8, int slot, float alpha) {
   auto& s = st();
-  if (!foldOn() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 1) return;
+  if (!foldOn() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != s.measPass) return;
   uint32_t* mx = s.mx + (size_t)slot * 3 * CH;
   measK<<<3 * CH, 1024, 0, STREAM>>>((const uint8_t*)a8, (const uint8_t*)b8, (const uint8_t*)d8, cs, np, n, sub(), mx);
   // (the scales are first read in pass 2, so all sites are done by one launch at its start: flushScales. A site with another alpha,

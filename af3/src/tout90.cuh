@@ -998,7 +998,7 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask;
+  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask; p.multSqrt = TOMA_MULT_SQRT;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
   p.ptrimBits = pTrim16Bits(L);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1071,7 +1071,7 @@ inline bool runGatedTin16_3WgPb8(const __nv_bfloat16* prodT, const float* gc, co
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask; p.dAmax = PROD_P8.dAmax; p.dEpsScaled = PROD_P8.dEpsScaled;
+  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask; p.multSqrt = TOMA_MULT_SQRT; p.dAmax = PROD_P8.dAmax; p.dEpsScaled = PROD_P8.dEpsScaled;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
   p.ptrimBits = pTrim16Bits(L);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1139,7 +1139,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
                         { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mbE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                         { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.g_in = FUSE_TIN16.g_in; p.b_in = FUSE_TIN16.b_in; p.mask = FUSE_TIN16.mask;
+  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.g_in = FUSE_TIN16.g_in; p.b_in = FUSE_TIN16.b_in; p.mask = FUSE_TIN16.mask; p.multSqrt = TOMA_MULT_SQRT;
   p.prodPtr = reinterpret_cast<const uint8_t*>(prodT);
   p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a16); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b16);
   p.L = L; p.Lp = Lp;
@@ -1216,7 +1216,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
   p.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN8.mask;
+  p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN8.mask; p.multSqrt = TOMA_MULT_SQRT;
   p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   p.e8io = eo.inv; p.e8kg = bf16x2Pow2(0.5f * eg.inv);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

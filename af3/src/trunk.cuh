@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include <climits>
+#include <queue>
 #include "pairtrack.cuh"
 #include "upswiglu90.cuh"
 #include "msapwa90.cuh"
@@ -5097,6 +5098,13 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
   }
   if (phase == 1) return pl;
+  if (TOMA_MULT_LN) {
+    const size_t plH = stPlStride ? stPlStride : pairs;
+    if (plh) tomaAddSingleBiasHalfK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(
+        reinterpret_cast<half*>(pl), TOMA_MULT_LN, heads, n, plH);
+    else tomaAddSingleBiasF32K<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(
+        pl, TOMA_MULT_LN, heads, n, plH);
+  }
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
@@ -5451,6 +5459,1201 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   }
   scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
 }
+// ---- Early/mid-recycle coarse-to-fine Pairformer ToMA (opt-in AF3_TRUNK_TOMA_PASSES > 0 under --toma, default 0 = off) ----
+template <class PT>
+__global__ void __launch_bounds__(256)
+trunkTomaPoolPairK(const PT* __restrict__ pair, PT* __restrict__ pm, PT* __restrict__ pm0,
+                   const int* __restrict__ gs, const int* __restrict__ gl, int n, int nm) {
+  const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+  const size_t ab = idx >> 4;
+  if (ab >= (size_t)nm * nm) return;
+  const int c = (int)(idx & 15) << 3;
+  const int a = (int)(ab / (size_t)nm), b = (int)(ab - (size_t)a * nm);
+  const int i0 = gs[a], li = gl[a], j0 = gs[b], lj = gl[b];
+  float v[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+  for (int di = 0; di < li; ++di) {
+    for (int dj = 0; dj < lj; ++dj) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(pair + ((size_t)(i0 + di) * n + (j0 + dj)) * 128 + c);
+      const PT* sp = reinterpret_cast<const PT*>(&raw);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v[k] += toF<PT>(sp[k]);
+    }
+  }
+  const float s = 1.f / (float)(li * lj);
+  uint4 out4;
+  PT* dp = reinterpret_cast<PT*>(&out4);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) dp[k] = fromF<PT>(v[k] * s);
+  *reinterpret_cast<uint4*>(pm + ab * 128 + c) = out4;
+  *reinterpret_cast<uint4*>(pm0 + ab * 128 + c) = out4;
+}
+template <class PT>
+__global__ void __launch_bounds__(256)
+trunkTomaUnpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pm, const PT* __restrict__ pm0,
+                     const int* __restrict__ t2m, const int* __restrict__ gl, int n, int nm, float alpha) {
+  const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+  const size_t ij = idx >> 4;
+  if (ij >= (size_t)n * n) return;
+  const int c = (int)(idx & 15) << 3;
+  const int i = (int)(ij / (size_t)n), j = (int)(ij - (size_t)i * n);
+  const int a = t2m[i], b = t2m[j];
+  const size_t ab = (size_t)a * nm + b;
+  if (gl && gl[a] == 1 && gl[b] == 1 && alpha == 1.0f) {
+    *reinterpret_cast<uint4*>(pair + ij * 128 + c) = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
+    return;
+  }
+  const uint4 rp = *reinterpret_cast<const uint4*>(pair + ij * 128 + c);
+  const uint4 r1 = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
+  const uint4 r0 = *reinterpret_cast<const uint4*>(pm0 + ab * 128 + c);
+  const PT* p = reinterpret_cast<const PT*>(&rp);
+  const PT* m1 = reinterpret_cast<const PT*>(&r1);
+  const PT* m0 = reinterpret_cast<const PT*>(&r0);
+  uint4 out4;
+  PT* dp = reinterpret_cast<PT*>(&out4);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) dp[k] = fromF<PT>(toF<PT>(p[k]) + alpha * (toF<PT>(m1[k]) - toF<PT>(m0[k])));
+  *reinterpret_cast<uint4*>(pair + ij * 128 + c) = out4;
+}
+__global__ void trunkTomaPoolSingleK(const float* __restrict__ single, float* __restrict__ sm, float* __restrict__ sm0,
+                                     const int* __restrict__ gs, const int* __restrict__ gl, int nm, int Cs) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)nm * Cs) return;
+  const int a = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)a * Cs);
+  float v = 0.f;
+  for (int d = 0; d < gl[a]; ++d) v += single[(size_t)(gs[a] + d) * Cs + c];
+  v /= (float)gl[a];
+  sm[idx] = v; sm0[idx] = v;
+}
+__global__ void trunkTomaUnpoolSingleK(float* __restrict__ single, const float* __restrict__ sm, const float* __restrict__ sm0,
+                                       const int* __restrict__ t2m, const int* __restrict__ gl, int n, int Cs, float alpha) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)n * Cs) return;
+  const int i = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)i * Cs);
+  const int a = t2m[i];
+  const size_t m = (size_t)a * Cs + c;
+  if (gl && gl[a] == 1 && alpha == 1.0f) { single[idx] = sm[m]; return; }
+  single[idx] += alpha * (sm[m] - sm0[m]);
+}
+__global__ void trunkTomaMaskK(const float* __restrict__ seqMask, const float* __restrict__ pairMask, float* __restrict__ seqM,
+                               float* __restrict__ pairM, const int* __restrict__ gs, const int* __restrict__ gl, int n, int nm) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)nm * nm) return;
+  const int a = (int)(idx / (size_t)nm), b = (int)(idx - (size_t)a * nm);
+  float v = 0.f;
+  for (int di = 0; di < gl[a]; ++di) for (int dj = 0; dj < gl[b]; ++dj) v = fmaxf(v, pairMask[(size_t)(gs[a] + di) * n + gs[b] + dj]);
+  pairM[idx] = v;
+  if (b == 0) { float s = 0.f; for (int d = 0; d < gl[a]; ++d) s = fmaxf(s, seqMask[gs[a] + d]); seqM[a] = s; }
+}
+__global__ void trunkTomaBuildMultWeightsLiveK(const int* __restrict__ gs, const int* __restrict__ gl,
+                                               const float* __restrict__ seqMask, float* __restrict__ multSqrt,
+                                               float* __restrict__ multLog2, float* __restrict__ multLn, int nm) {
+  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (k >= nm) return;
+  int valid = 0;
+  if (seqMask) {
+    const int s0 = gs[k], len = gl[k];
+    for (int d = 0; d < len; ++d) if (seqMask[s0 + d] > 0.f) ++valid;
+  } else {
+    valid = gl[k];
+  }
+  if (valid <= 0) {
+    multSqrt[k] = 0.f; multLog2[k] = 0.f; multLn[k] = 0.f;
+  } else {
+    const float g = (float)valid;
+    multSqrt[k] = sqrtf(g); multLog2[k] = log2f(g); multLn[k] = logf(g);
+  }
+}
+// Pass-0 exact adjacent pooling error (1D polymer ToMe sensitivity): grid=n, block=128.
+// Computes per-edge ||z[i,:] - z[i+1,:]||_F^2 + ||z[:,i] - z[:,i+1]||_F^2 (normalized by live n) and ||s[i] - s[i+1]||_2^2 / Cs.
+template <class PT>
+__global__ void __launch_bounds__(128)
+trunkTomaPass0LocalErrK(const PT* __restrict__ pair, const float* __restrict__ single, const int* __restrict__ asym,
+                        const float* __restrict__ seqMask, int n, int Cs, int skipDiag,
+                        float* __restrict__ outErrPair, float* __restrict__ outErrSingle) {
+  const int i = (int)blockIdx.x;
+  const int c = (int)threadIdx.x;
+  if (i >= n) return;
+  if (i + 1 >= n || asym[i] != asym[i + 1] || (seqMask && (seqMask[i] <= 0.f || seqMask[i + 1] <= 0.f))) {
+    if (c == 0) { outErrPair[i] = -1.f; outErrSingle[i] = -1.f; }
+    return;
+  }
+  float accP = 0.f;
+  int cnt = 0;
+  for (int j = 0; j < n; ++j) {
+    if (skipDiag && (j == i || j == i + 1)) continue;
+    if (seqMask && seqMask[j] <= 0.f) continue;
+    const float dr = toF<PT>(pair[((size_t)i * n + j) * 128 + c]) - toF<PT>(pair[((size_t)(i + 1) * n + j) * 128 + c]);
+    const float dc = toF<PT>(pair[((size_t)j * n + i) * 128 + c]) - toF<PT>(pair[((size_t)j * n + (i + 1)) * 128 + c]);
+    accP += dr * dr + dc * dc;
+    ++cnt;
+  }
+  __shared__ float ws[4];
+  const int lane = c & 31, wid = c >> 5;
+  float sp = accP;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, off);
+  if (lane == 0) ws[wid] = sp;
+  __syncthreads();
+  if (c == 0) {
+    outErrPair[i] = (cnt > 0) ? ((ws[0] + ws[1] + ws[2] + ws[3]) / (float)cnt) : -1.f;
+  }
+  __syncthreads();
+  float accS = 0.f;
+  if (single && Cs > 0) {
+    for (int k = c; k < Cs; k += 128) {
+      const float ds = single[(size_t)i * Cs + k] - single[(size_t)(i + 1) * Cs + k];
+      accS += ds * ds;
+    }
+  }
+  float ss = accS;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  if (lane == 0) ws[wid] = ss;
+  __syncthreads();
+  if (c == 0) {
+    outErrSingle[i] = (single && Cs > 0) ? ((ws[0] + ws[1] + ws[2] + ws[3]) / (float)Cs) : 0.f;
+  }
+}
+// Pass-0 long-range intra-chain 3D structural hub scorer (MSA-free analog of coevolution h_in): grid=n, block=128.
+// Computes top-4 mean centered L2 energy over same-chain partners j with |i - j| >= minSep, plus
+// E_j[||z_sym||^2] (outBg) and Var_j(z_sym) (outVar) with zero extra HBM reads for dimensionless V_frac = Var / E[||z||^2].
+template <class PT>
+__global__ void __launch_bounds__(128)
+trunkTomaPass0IntraHubK(const PT* __restrict__ pair, const int* __restrict__ cidOf, const int* __restrict__ chOff,
+                        const int* __restrict__ chToks, const float* __restrict__ seqMask,
+                        int n, int minSep, float* __restrict__ outIntra, float* __restrict__ outBg,
+                        float* __restrict__ outVar) {
+  const int i = (int)blockIdx.x;
+  const int c = (int)threadIdx.x;
+  if (i >= n) return;
+  const int ai = cidOf[i];
+  if (ai < 0 || (seqMask && seqMask[i] <= 0.f)) {
+    if (c == 0) { outIntra[i] = -1e30f; if (outBg) outBg[i] = -1.f; if (outVar) outVar[i] = -1.f; }
+    return;
+  }
+  const int lo = chOff[ai], hi = chOff[ai + 1];
+  float sum = 0.f, sumSq = 0.f;
+  int cnt = 0;
+  for (int idx = lo; idx < hi; ++idx) {
+    const int j = chToks[idx];
+    if (abs(j - i) < minSep || (seqMask && seqMask[j] <= 0.f)) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    const float zm = 0.5f * (z0 + z1);
+    sum += zm;
+    sumSq += zm * zm;
+    ++cnt;
+  }
+  if (cnt <= 0) { if (c == 0) { outIntra[i] = -1e30f; if (outBg) outBg[i] = -1.f; if (outVar) outVar[i] = -1.f; } return; }
+  const float mu = sum / (float)cnt;
+  __shared__ float warpSum[4];
+  const int lane = c & 31, wid = c >> 5;
+  if (outBg || outVar) {
+    float bgC = sumSq / (float)cnt;
+    float muC = mu * mu;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) bgC += __shfl_xor_sync(0xffffffffu, bgC, off);
+    if (lane == 0) warpSum[wid] = bgC;
+    __syncthreads();
+    const float bgTot = warpSum[0] + warpSum[1] + warpSum[2] + warpSum[3];
+    __syncthreads();
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) muC += __shfl_xor_sync(0xffffffffu, muC, off);
+    if (lane == 0) warpSum[wid] = muC;
+    __syncthreads();
+    if (c == 0) {
+      const float muTot = warpSum[0] + warpSum[1] + warpSum[2] + warpSum[3];
+      if (outBg) outBg[i] = bgTot;
+      if (outVar) outVar[i] = fmaxf(0.f, bgTot - muTot);
+    }
+    __syncthreads();
+  }
+  float top4[4] = { 0.f, 0.f, 0.f, 0.f };
+  for (int idx = lo; idx < hi; ++idx) {
+    const int j = chToks[idx];
+    if (abs(j - i) < minSep || (seqMask && seqMask[j] <= 0.f)) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    const float d = 0.5f * (z0 + z1) - mu;
+    float s = d * d;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (lane == 0) warpSum[wid] = s;
+    __syncthreads();
+    if (c == 0) {
+      const float tot = warpSum[0] + warpSum[1] + warpSum[2] + warpSum[3];
+      if (tot > top4[3]) {
+        top4[3] = tot;
+        if (top4[3] > top4[2]) { float tmp = top4[2]; top4[2] = top4[3]; top4[3] = tmp; }
+        if (top4[2] > top4[1]) { float tmp = top4[1]; top4[1] = top4[2]; top4[2] = tmp; }
+        if (top4[1] > top4[0]) { float tmp = top4[0]; top4[0] = top4[1]; top4[1] = tmp; }
+      }
+    }
+    __syncthreads();
+  }
+  if (c == 0) {
+    const int k = cnt < 4 ? cnt : 4;
+    outIntra[i] = (top4[0] + top4[1] + top4[2] + top4[3]) / (float)k;
+  }
+}
+// Live cross-chain pair interaction scorer on post-Pass-0 t.pair (1 block per residue i, 128 threads = 1 thread/channel).
+// Computes exact centered cross-chain L2 deviation max_{j not in chain(i)} ||0.5*(z[i,j]+z[j,i]) - mu_i||_2^2 in ~0.15 ms.
+template <class PT>
+__global__ void __launch_bounds__(128)
+trunkTomaCrossChainScoreK(const PT* __restrict__ pair, const int* __restrict__ asym, const float* __restrict__ seqMask,
+                          int n, float* __restrict__ outScores) {
+  const int i = (int)blockIdx.x;
+  const int c = (int)threadIdx.x;
+  if (i >= n) return;
+  if (seqMask && seqMask[i] <= 0.f) { if (c == 0) outScores[i] = -1e30f; return; }
+  const int ai = asym[i];
+  float sum = 0.f;
+  int cnt = 0;
+  for (int j = 0; j < n; ++j) {
+    if (asym[j] == ai || (seqMask && seqMask[j] <= 0.f)) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    sum += 0.5f * (z0 + z1);
+    ++cnt;
+  }
+  if (cnt <= 0) { if (c == 0) outScores[i] = -1e30f; return; }
+  const float mu = sum / (float)cnt;
+  __shared__ float warpSum[4];
+  float bestD2 = -1.f;
+  const int lane = c & 31, wid = c >> 5;
+  for (int j = 0; j < n; ++j) {
+    if (asym[j] == ai || (seqMask && seqMask[j] <= 0.f)) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    const float d = 0.5f * (z0 + z1) - mu;
+    float s = d * d;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (lane == 0) warpSum[wid] = s;
+    __syncthreads();
+    if (c == 0) {
+      const float tot = warpSum[0] + warpSum[1] + warpSum[2] + warpSum[3];
+      if (tot > bestD2) bestD2 = tot;
+    }
+    __syncthreads();
+  }
+  if (c == 0) outScores[i] = bestD2;
+}
+// Per-chain-pair centered L2 cross-chain scorer: grid=(n, nCh), block=128.
+// Scores each residue i separately against every other chain b so strong H-L interfaces never drown out weaker CDR-Ag epitopes.
+template <class PT>
+__global__ void __launch_bounds__(128)
+trunkTomaChainPairScoreK(const PT* __restrict__ pair, const int* __restrict__ cidOf, const int* __restrict__ chOff,
+                         const int* __restrict__ chToks, const float* __restrict__ seqMask,
+                         int n, int nCh, float* __restrict__ outScores) {
+  const int i = (int)blockIdx.x;
+  const int b = (int)blockIdx.y;
+  const int c = (int)threadIdx.x;
+  if (i >= n || b >= nCh) return;
+  const int ai = cidOf[i];
+  if (ai < 0 || ai == b || (seqMask && seqMask[i] <= 0.f)) {
+    if (c == 0) outScores[(size_t)i * nCh + b] = -1e30f;
+    return;
+  }
+  const int lo = chOff[b], hi = chOff[b + 1];
+  float sum = 0.f;
+  int cnt = 0;
+  for (int idx = lo; idx < hi; ++idx) {
+    const int j = chToks[idx];
+    if (seqMask && seqMask[j] <= 0.f) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    sum += 0.5f * (z0 + z1);
+    ++cnt;
+  }
+  if (cnt <= 0) { if (c == 0) outScores[(size_t)i * nCh + b] = -1e30f; return; }
+  const float mu = sum / (float)cnt;
+  __shared__ float warpSum[4];
+  float bestD2 = -1.f;
+  const int lane = c & 31, wid = c >> 5;
+  for (int idx = lo; idx < hi; ++idx) {
+    const int j = chToks[idx];
+    if (seqMask && seqMask[j] <= 0.f) continue;
+    const float z0 = toF<PT>(pair[((size_t)i * n + j) * 128 + c]);
+    const float z1 = toF<PT>(pair[((size_t)j * n + i) * 128 + c]);
+    const float d = 0.5f * (z0 + z1) - mu;
+    float s = d * d;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (lane == 0) warpSum[wid] = s;
+    __syncthreads();
+    if (c == 0) {
+      const float tot = warpSum[0] + warpSum[1] + warpSum[2] + warpSum[3];
+      if (tot > bestD2) bestD2 = tot;
+    }
+    __syncthreads();
+  }
+  if (c == 0) outScores[(size_t)i * nCh + b] = bestD2;
+}
+
+struct TrunkTomaPhase {
+  bool ready = false;
+  int nm = 0, groups = 0, singles = 0;
+  int* d_gs = nullptr; int* d_gl = nullptr; int* d_t2m = nullptr;
+};
+struct TrunkTomaDevBuf {
+  int* buf[2][3] = {};   // [phase 0..1][0=gs, 1=gl, 2=t2m]
+  size_t cap[2][3] = {};
+};
+inline LF_TLS TrunkTomaDevBuf TRUNK_TOMA_DEV;
+inline LF_TLS bool TRUNK_TOMA_DEV_HOOKED = false;
+inline int* trunkTomaDevEnsure(int phase, int slot, size_t count) {
+  if (!TRUNK_TOMA_DEV_HOOKED) {
+    FORGET_HOOKS.push_back([] {
+      for (int ph = 0; ph < 2; ++ph)
+        for (int sl = 0; sl < 3; ++sl) {
+          if (TRUNK_TOMA_DEV.buf[ph][sl]) CK(cudaFree(TRUNK_TOMA_DEV.buf[ph][sl]));
+          TRUNK_TOMA_DEV.buf[ph][sl] = nullptr;
+          TRUNK_TOMA_DEV.cap[ph][sl] = 0;
+        }
+    });
+    TRUNK_TOMA_DEV_HOOKED = true;
+  }
+  const size_t need = std::max<size_t>(1, count);
+  if (TRUNK_TOMA_DEV.cap[phase][slot] < need) {
+    if (TRUNK_TOMA_DEV.buf[phase][slot]) {
+      CK(cudaStreamSynchronize(STREAM));
+      CK(cudaFree(TRUNK_TOMA_DEV.buf[phase][slot]));
+      TRUNK_TOMA_DEV.buf[phase][slot] = nullptr;
+      TRUNK_TOMA_DEV.cap[phase][slot] = 0;
+    }
+    CK(cudaMalloc(&TRUNK_TOMA_DEV.buf[phase][slot], need * sizeof(int)));
+    TRUNK_TOMA_DEV.cap[phase][slot] = need;
+  }
+  return TRUNK_TOMA_DEV.buf[phase][slot];
+}
+struct TrunkTomaPlan {
+  bool ready = false;
+  bool staggerReady = false;
+  int n = 0, g = 2, nProtEnt = 0, nProtChains = 0, nAnchors = 0, pickMode = 0, effPasses = -1;
+  float keep = 0.20f;
+  TrunkTomaPhase ph[2];
+  std::string reason = "off";
+};
+inline LF_TLS TrunkTomaPlan TRUNK_TOMA_PLAN;
+inline LF_TLS bool TRUNK_TOMA_PASS = false;
+inline LF_TLS int TRUNK_TOMA_PHASE = 0;
+
+inline int trunkTomaPassesEnv() {
+  if (!lfmath::allowToma()) return 0;
+  static const int v = getenv("AF3_TRUNK_TOMA_PASSES") ? std::max(0, atoi(getenv("AF3_TRUNK_TOMA_PASSES"))) : 0;
+  return v;
+}
+inline int trunkTomaP0Env() {
+  static const int v = getenv("AF3_TRUNK_TOMA_P0") ? std::max(0, atoi(getenv("AF3_TRUNK_TOMA_P0"))) : 2;
+  return v;
+}
+inline bool trunkTomaStaggerEnv() {
+  static const bool v = !(getenv("AF3_TRUNK_TOMA_STAGGER") && !atoi(getenv("AF3_TRUNK_TOMA_STAGGER")));
+  return v;
+}
+inline bool trunkTomaTraceOn() {
+  static const bool v = getenv("AF3_TRUNK_TOMA_TRACE") && atoi(getenv("AF3_TRUNK_TOMA_TRACE")) != 0;
+  return v;
+}
+
+inline bool loadTrunkExtScores(int n, int nProt, const std::vector<uint8_t>& stdProtMask, std::vector<float>& outPct) {
+  const char* path = getenv("AF3_TRUNK_TOMA_EXT_FILE");
+  if (!path || !*path) return false;
+  FILE* f = fopen(path, "r");
+  if (!f) return false;
+  outPct.clear();
+  auto parseLine = [&](const std::string& ln) -> bool {
+    const char* s = ln.c_str();
+    char* end = nullptr;
+    std::vector<float> vals;
+    while (*s) {
+      while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+      if (!*s || *s == '#') break;
+      float v = strtof(s, &end);
+      if (end == s) break;
+      if (!std::isfinite(v)) v = 0.f;
+      vals.push_back(v);
+      s = end;
+    }
+    auto tryBind = [&](const float* ptr, int cnt) -> bool {
+      if (cnt == n) { outPct.assign(ptr, ptr + n); return true; }
+      if (cnt == nProt && nProt > 0) {
+        outPct.assign(n, 1.f);
+        int pi = 0;
+        for (int i = 0; i < n; ++i) if (stdProtMask[i]) outPct[i] = ptr[pi++];
+        return true;
+      }
+      return false;
+    };
+    if (tryBind(vals.data(), (int)vals.size())) return true;
+    if (!vals.empty() && ((int)lroundf(vals[0]) == n || (int)lroundf(vals[0]) == nProt) &&
+        tryBind(vals.data() + 1, (int)vals.size() - 1)) return true;
+    return false;
+  };
+  char buf[65536];
+  std::string line;
+  while (fgets(buf, sizeof(buf), f)) {
+    line += buf;
+    if (!line.empty() && line.back() == '\n') {
+      if (parseLine(line)) { fclose(f); return true; }
+      line.clear();
+    }
+  }
+  if (!line.empty() && parseLine(line)) { fclose(f); return true; }
+  fclose(f);
+  return false;
+}
+
+inline void prepareTrunkTomaPlan(const Trunk& t, const std::vector<float>* chainPct, bool hasNA, bool pairIsLive) {
+  const int n = t.n;
+  TrunkTomaPlan& p = TRUNK_TOMA_PLAN;
+  p = TrunkTomaPlan{};
+  p.n = n;
+  const int ttPasses = trunkTomaPassesEnv();
+  if (ttPasses <= 0) { p.reason = "off"; return; }
+  if (!hopperKernels() || mg::WORLD != 1 || !t.p16 || t.C != 128 || !t.pair || TIGHT_STACK ||
+      shortPair((size_t)n * n, t.C) || !M.has("batch.asymId") || M.len("batch.asymId") < (size_t)n) {
+    p.reason = "unsupported"; return;
+  }
+  static const int minN = getenv("AF3_TRUNK_TOMA_MIN_N") ? atoi(getenv("AF3_TRUNK_TOMA_MIN_N")) : 256;
+  static const int naOff = getenv("AF3_TRUNK_TOMA_NA_OFF") ? atoi(getenv("AF3_TRUNK_TOMA_NA_OFF")) : 1;
+  static const int maxEnt = getenv("AF3_TRUNK_TOMA_MAX_ENT") ? atoi(getenv("AF3_TRUNK_TOMA_MAX_ENT")) : 0;
+  if (n < minN) { p.reason = "n<minN"; return; }
+  if (naOff && hasNA) { p.reason = "has_na"; return; }
+  static const int g = getenv("AF3_TRUNK_TOMA_G") ? std::clamp(atoi(getenv("AF3_TRUNK_TOMA_G")), 2, 4) : 2;
+  static const bool useTriple = getenv("AF3_TRUNK_TOMA_TRIPLE") && atoi(getenv("AF3_TRUNK_TOMA_TRIPLE")) != 0;
+  static const float keep = getenv("AF3_TRUNK_TOMA_KEEP") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_KEEP")), 0.f, 0.90f) : 0.20f;
+  static const int shortMax = getenv("AF3_TRUNK_TOMA_SHORT_MAX") ? atoi(getenv("AF3_TRUNK_TOMA_SHORT_MAX")) : 80;
+  static const int anchorPct = getenv("AF3_TRUNK_TOMA_ANCHOR_PCT") ? std::clamp(atoi(getenv("AF3_TRUNK_TOMA_ANCHOR_PCT")), 0, 60) : 0;
+  static const bool anchorExclProt = !(getenv("AF3_TRUNK_TOMA_ANCHOR_EXCL_PROT") && !atoi(getenv("AF3_TRUNK_TOMA_ANCHOR_EXCL_PROT")));
+  // AF3_TRUNK_TOMA_PICK:
+  //   0 = legacy MSA C^span / EXT_FILE
+  //   1 = Pass-0 exact adjacent pooling error e_loc (MSA-free)
+  //   2 = Pass-0 dual intra-chain 3D hubs h_intra + local pooling error e_loc (MSA-free)
+  //   3 = Pass-0 unified h_intra + e_loc + Bayesian per-chain-pair cross-chain posterior h_cross (MSA-free, default)
+  //   4 = Pass-0 exact 1D greedy min-error ToMe (delta_merge) + h_intra/h_cross pinning (MSA-free)
+  static const int pickMode = getenv("AF3_TRUNK_TOMA_PICK") ? std::clamp(atoi(getenv("AF3_TRUNK_TOMA_PICK")), 0, 4) : 3;
+  static const int dualMode = getenv("AF3_TRUNK_TOMA_DUAL_MODE") ? atoi(getenv("AF3_TRUNK_TOMA_DUAL_MODE")) : 4;
+  static const float wSingle = getenv("AF3_TRUNK_TOMA_WS") ? std::max(0.f, (float)atof(getenv("AF3_TRUNK_TOMA_WS"))) : 0.5f;
+  static const float wIntra = getenv("AF3_TRUNK_TOMA_WINTRA") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_WINTRA")), 0.f, 1.f) : 0.5f;
+  static const float wLoc = getenv("AF3_TRUNK_TOMA_WLOC") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_WLOC")), 0.f, 1.f) : 0.33f;
+  static const bool normEloc = !(getenv("AF3_TRUNK_TOMA_NORM_ELOC") && !atoi(getenv("AF3_TRUNK_TOMA_NORM_ELOC")));
+  static const int intraSep = getenv("AF3_TRUNK_TOMA_INTRA_SEP") ? std::max(2, atoi(getenv("AF3_TRUNK_TOMA_INTRA_SEP"))) : 6;
+  static const float crossW = getenv("AF3_TRUNK_TOMA_CROSS_W") ? std::max(0.f, (float)atof(getenv("AF3_TRUNK_TOMA_CROSS_W"))) : 0.f;
+  static const float bayesPin = getenv("AF3_TRUNK_TOMA_BAYES_PIN") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_BAYES_PIN")), 0.f, 1.f) : 0.90f;
+  static const float bayesCap = getenv("AF3_TRUNK_TOMA_BAYES_CAP") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_BAYES_CAP")), 0.01f, 0.5f) : 0.10f;
+  static const float corePin = getenv("AF3_TRUNK_TOMA_CORE_PIN") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_CORE_PIN")), 0.f, 0.5f) : 0.10f;
+  static const float loopPin = getenv("AF3_TRUNK_TOMA_LOOP_PIN") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_LOOP_PIN")), 0.f, 0.5f) : 0.0f;
+  static const float bayesTau = getenv("AF3_TRUNK_TOMA_BAYES_TAU") ? (float)atof(getenv("AF3_TRUNK_TOMA_BAYES_TAU")) : 4.5f;
+  static const float bayesGamma = getenv("AF3_TRUNK_TOMA_BAYES_GAMMA") ? (float)atof(getenv("AF3_TRUNK_TOMA_BAYES_GAMMA")) : 1.5f;
+  static const float bayesZ0 = getenv("AF3_TRUNK_TOMA_BAYES_Z0") ? (float)atof(getenv("AF3_TRUNK_TOMA_BAYES_Z0")) : 3.0f;
+  static const float bayesS0 = getenv("AF3_TRUNK_TOMA_BAYES_S0") ? std::max(0.1f, (float)atof(getenv("AF3_TRUNK_TOMA_BAYES_S0"))) : 0.75f;
+  static const float bayesFloor = getenv("AF3_TRUNK_TOMA_BAYES_FLOOR") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_BAYES_FLOOR")), 0.f, 1.f) : 0.10f;
+  // AF3_TRUNK_TOMA_ANCHOR_MODE: 0 = global max L2, 1 = flat per-chain-pair pct, 2 = Bayesian per-chain-pair posterior h_cross
+  static const int anchorMode = getenv("AF3_TRUNK_TOMA_ANCHOR_MODE") ? atoi(getenv("AF3_TRUNK_TOMA_ANCHOR_MODE")) : 2;
+  const bool wantStagger = trunkTomaStaggerEnv();
+
+  const size_t sn = (size_t)n;
+  const int* asymId = M.i("batch.asymId");
+  const int* entityId = (M.has("batch.entityId") && M.len("batch.entityId") >= sn) ? M.i("batch.entityId")
+                      : ((M.has("batch.features.entityId") && M.len("batch.features.entityId") >= sn) ? M.i("batch.features.entityId") : asymId);
+  const float* hSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t hSeqLen = hSeq ? M.len("batch.seqMask") : 0;
+  const int* isLig = (M.has("batch.isLigand") && M.len("batch.isLigand") >= sn) ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = (M.has("batch.isDna") && M.len("batch.isDna") >= sn) ? M.i("batch.isDna") : nullptr;
+  const int* isRna = (M.has("batch.isRna") && M.len("batch.isRna") >= sn) ? M.i("batch.isRna") : nullptr;
+  const int* isMod = (M.has("batch.isModified") && M.len("batch.isModified") >= sn) ? M.i("batch.isModified") : nullptr;
+  auto isLive = [&](int i) -> bool { return !hSeq || (size_t)i >= hSeqLen || hSeq[i] > 0.f; };
+  auto isStdProt = [&](int i) -> bool {
+    return isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
+  };
+  std::map<int, int> asymLen;
+  std::set<int> protEnts;
+  std::map<int, int> asymToCid;
+  std::vector<std::vector<int>> chTokList;
+  std::vector<int> hCidOf(n, -1);
+  for (int i = 0; i < n; ++i) {
+    const bool liveProt = isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]);
+    if (liveProt) {
+      asymLen[asymId[i]]++;
+      protEnts.insert(entityId[i]);
+      auto it = asymToCid.find(asymId[i]);
+      int cid = (it == asymToCid.end()) ? (int)chTokList.size() : it->second;
+      if (it == asymToCid.end()) { asymToCid[asymId[i]] = cid; chTokList.emplace_back(); }
+      chTokList[cid].push_back(i);
+      hCidOf[i] = cid;
+    }
+  }
+  const int nCh = (int)chTokList.size();
+  p.nProtEnt = (int)protEnts.size();
+  p.nProtChains = nCh;
+  if (p.nProtEnt <= 0) { p.reason = "no_prot"; return; }
+  if (maxEnt > 0 && p.nProtEnt > maxEnt) { p.reason = "heteromer_guard"; return; }
+
+  std::vector<uint8_t> stdProtMask(n, 0u);
+  int nStdProt = 0;
+  for (int i = 0; i < n; ++i) { if (isStdProt(i)) { stdProtMask[i] = 1u; ++nStdProt; } }
+
+  auto rankPctSubset = [](const std::vector<int>& idxs, const std::vector<float>& vals, std::vector<float>& out) {
+    std::vector<std::pair<float, int>> sc;
+    sc.reserve(idxs.size());
+    for (int ii : idxs) {
+      if (std::isfinite(vals[ii]) && vals[ii] > -1e20f) sc.push_back({ vals[ii], ii });
+    }
+    if (sc.empty()) return;
+    std::sort(sc.begin(), sc.end(), [](const auto& x, const auto& y) {
+      return (x.first != y.first) ? (x.first < y.first) : (x.second < y.second);
+    });
+    const float den = (float)std::max(1, (int)sc.size() - 1);
+    for (size_t k = 0; k < sc.size(); ++k) out[sc[k].second] = (float)k / den;
+  };
+
+  const bool liveGpuOk = pairIsLive && t.p16 && t.C == 128 && t.pair;
+  const bool needPass0 = liveGpuOk && (pickMode >= 1);
+  const bool needIntra = liveGpuOk && (pickMode >= 2);
+  const bool needChainPair = liveGpuOk && nCh >= 2 && nCh <= 32 &&
+                             ((pickMode == 3 && (crossW > 0.f || bayesPin > 0.f)) ||
+                              (pickMode == 4 && bayesPin > 0.f) ||
+                              (anchorPct > 0 && anchorMode >= 1));
+  const bool needGlobalCross = liveGpuOk && nCh >= 2 && anchorPct > 0 && (anchorMode == 0 || nCh > 32);
+
+  // Upload chain tables once if any per-chain GPU kernel runs (keep host staging alive until STREAM sync below)
+  std::vector<int> hChOff, hChToks;
+  int *dCid = nullptr, *dChOff = nullptr, *dChToks = nullptr, *dAsym = nullptr;
+  if (needIntra || needChainPair) {
+    hChOff.assign(nCh + 1, 0);
+    hChToks.reserve(n);
+    for (int c = 0; c < nCh; ++c) {
+      hChOff[c] = (int)hChToks.size();
+      for (int ii : chTokList[c]) hChToks.push_back(ii);
+    }
+    hChOff[nCh] = (int)hChToks.size();
+    dCid = scratch<int>("tt.cid", n);
+    dChOff = scratch<int>("tt.choff", nCh + 1);
+    dChToks = scratch<int>("tt.chtoks", std::max(1, (int)hChToks.size()));
+    CK(cudaMemcpyAsync(dCid, hCidOf.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dChOff, hChOff.data(), (size_t)(nCh + 1) * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    if (!hChToks.empty()) CK(cudaMemcpyAsync(dChToks, hChToks.data(), hChToks.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  }
+  if (needPass0 || needGlobalCross) {
+    dAsym = scratch<int>("tt.asym", n);
+    CK(cudaMemcpyAsync(dAsym, asymId, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  }
+
+  // Launch all requested Pass-0 GPU kernels back-to-back before one single stream sync
+  static const int skipDiagEnv = getenv("AF3_TRUNK_TOMA_ELOC_SKIPDIAG") ? atoi(getenv("AF3_TRUNK_TOMA_ELOC_SKIPDIAG")) : 1;
+  float *dErrP = nullptr, *dErrS = nullptr, *dIntra = nullptr, *dBg = nullptr, *dVar = nullptr, *dPS = nullptr, *dCrossG = nullptr;
+  if (needPass0) {
+    dErrP = scratch<float>("tt.errp", n);
+    dErrS = scratch<float>("tt.errs", n);
+    WITH_P16(trunkTomaPass0LocalErrK<PT><<<(unsigned)n, 128, 0, STREAM>>>(
+        reinterpret_cast<const PT*>(t.pair), t.single, dAsym, t.seqMask, n, t.Cs, skipDiagEnv, dErrP, dErrS));
+  }
+  if (needIntra) {
+    dIntra = scratch<float>("tt.intra", n);
+    dBg = scratch<float>("tt.bg", n);
+    dVar = scratch<float>("tt.var", n);
+    WITH_P16(trunkTomaPass0IntraHubK<PT><<<(unsigned)n, 128, 0, STREAM>>>(
+        reinterpret_cast<const PT*>(t.pair), dCid, dChOff, dChToks, t.seqMask, n, intraSep, dIntra, dBg, dVar));
+  }
+  if (needChainPair) {
+    dPS = scratch<float>("tt.pscores", (size_t)n * nCh);
+    WITH_P16(trunkTomaChainPairScoreK<PT><<<dim3((unsigned)n, (unsigned)nCh), 128, 0, STREAM>>>(
+        reinterpret_cast<const PT*>(t.pair), dCid, dChOff, dChToks, t.seqMask, n, nCh, dPS));
+  }
+  if (needGlobalCross) {
+    dCrossG = scratch<float>("tt.scores", n);
+    WITH_P16(trunkTomaCrossChainScoreK<PT><<<(unsigned)n, 128, 0, STREAM>>>(
+        reinterpret_cast<const PT*>(t.pair), dAsym, t.seqMask, n, dCrossG));
+  }
+
+  std::vector<float> hErrP, hErrS, hIntra, hBg, hVar, hPS, hCrossG;
+  if (needPass0) {
+    hErrP.assign(n, -1.f); hErrS.assign(n, -1.f);
+    CK(cudaMemcpyAsync(hErrP.data(), dErrP, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hErrS.data(), dErrS, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
+  if (needIntra) {
+    hIntra.assign(n, -1e30f); hBg.assign(n, -1.f); hVar.assign(n, -1.f);
+    CK(cudaMemcpyAsync(hIntra.data(), dIntra, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hBg.data(), dBg, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hVar.data(), dVar, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
+  if (needChainPair) {
+    hPS.assign((size_t)n * nCh, -1e30f);
+    CK(cudaMemcpyAsync(hPS.data(), dPS, hPS.size() * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
+  if (needGlobalCross) {
+    hCrossG.assign(n, -1e30f);
+    CK(cudaMemcpyAsync(hCrossG.data(), dCrossG, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  }
+  if (needPass0 || needIntra || needChainPair || needGlobalCross) CK(cudaStreamSynchronize(STREAM));
+
+  // Bayesian per-chain-pair cross-chain interaction posterior h_cross[i] in [0, 1]
+  std::vector<float> hCrossBayes(n, 0.f);
+  std::vector<float> hCrossFlatPct(n, -1.f);
+  if (needChainPair) {
+    auto medianOf = [](std::vector<float>& v) -> float {
+      if (v.empty()) return 0.f;
+      const size_t m = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + m, v.end());
+      float hi = v[m];
+      if ((v.size() & 1) == 1) return hi;
+      float lo = *std::max_element(v.begin(), v.begin() + m);
+      return 0.5f * (lo + hi);
+    };
+    std::vector<float> medAB((size_t)nCh * nCh, 0.f), madAB((size_t)nCh * nCh, 0.f), tailAB((size_t)nCh * nCh, 0.f);
+    std::vector<int> cntAB((size_t)nCh * nCh, 0);
+    std::vector<float> maxMadA(nCh, 0.f);
+    // Pass 1: median, MAD, and flat per-chain-pair percentile
+    for (int a = 0; a < nCh; ++a) {
+      for (int b = 0; b < nCh; ++b) {
+        if (b == a) continue;
+        std::vector<std::pair<float, int>> sc;
+        std::vector<float> vals;
+        sc.reserve(chTokList[a].size()); vals.reserve(chTokList[a].size());
+        for (int ii : chTokList[a]) {
+          if (!isStdProt(ii)) continue;
+          const float v = hPS[(size_t)ii * nCh + b];
+          if (std::isfinite(v) && v > -1e20f) { sc.push_back({ v, ii }); vals.push_back(v); }
+        }
+        if (sc.empty()) continue;
+        cntAB[(size_t)a * nCh + b] = (int)sc.size();
+        std::sort(sc.begin(), sc.end(), [](const auto& x, const auto& y) {
+          return (x.first != y.first) ? (x.first < y.first) : (x.second < y.second);
+        });
+        const float den = (float)std::max(1, (int)sc.size() - 1);
+        for (size_t k = 0; k < sc.size(); ++k) {
+          const float pr = (float)k / den;
+          if (pr > hCrossFlatPct[sc[k].second]) hCrossFlatPct[sc[k].second] = pr;
+        }
+        const float md = medianOf(vals);
+        std::vector<float> dev(vals.size());
+        for (size_t k = 0; k < vals.size(); ++k) {
+          const float dv = fabsf(vals[k] - md);
+          dev[k] = std::isfinite(dv) ? dv : 0.f;
+        }
+        float mad = 1.4826f * medianOf(dev);
+        if (!std::isfinite(mad)) mad = 0.f;
+        if (mad < 1e-6f && sc.size() >= 4) {
+          const float iqr = sc[(3 * sc.size()) / 4].first - sc[sc.size() / 4].first;
+          mad = std::isfinite(iqr) ? (0.7413f * iqr) : 0.f;
+        }
+        medAB[(size_t)a * nCh + b] = md;
+        madAB[(size_t)a * nCh + b] = mad;
+        if (mad > maxMadA[a]) maxMadA[a] = mad;
+      }
+    }
+    // Pass 2: floored z-scores and top-5% tail excess T_{a,b}
+    std::vector<float> zAll((size_t)n * nCh, -1e30f);
+    for (int a = 0; a < nCh; ++a) {
+      const float floorA = bayesFloor * maxMadA[a];
+      for (int b = 0; b < nCh; ++b) {
+        if (b == a || cntAB[(size_t)a * nCh + b] <= 0) continue;
+        const float md = medAB[(size_t)a * nCh + b];
+        const float den = std::max({ madAB[(size_t)a * nCh + b], floorA, 1e-4f });
+        std::vector<float> zs;
+        zs.reserve(chTokList[a].size());
+        for (int ii : chTokList[a]) {
+          if (!isStdProt(ii)) continue;
+          const float v = hPS[(size_t)ii * nCh + b];
+          if (!std::isfinite(v) || v <= -1e20f) continue;
+          const float z = (v - md) / den;
+          if (!std::isfinite(z)) continue;
+          zAll[(size_t)ii * nCh + b] = z;
+          zs.push_back(z);
+        }
+        if (zs.empty()) continue;
+        const int kTop = std::clamp((int)lroundf(0.05f * (float)zs.size()), 3, 10);
+        const int kEff = std::min((int)zs.size(), kTop);
+        std::nth_element(zs.begin(), zs.begin() + kEff, zs.end(), std::greater<float>());
+        float sumTop = 0.f;
+        for (int k = 0; k < kEff; ++k) sumTop += zs[k];
+        tailAB[(size_t)a * nCh + b] = sumTop / (float)kEff;
+      }
+    }
+    // Pass 3: symmetric chain-pair interaction posterior w_{a,b} = P(I_{a,b}=1 | S) and per-residue Noisy-OR union h_cross[i]
+    const float p0 = std::min(0.95f, 2.0f / (float)std::max(1, nCh - 1));
+    const float logitP0 = logf(p0 / (1.f - p0));
+    std::vector<float> wAB((size_t)nCh * nCh, 0.f);
+    std::vector<std::tuple<float, float, int, int>> pairLog;
+    int activePairs = 0, totalPairs = 0;
+    for (int a = 0; a < nCh; ++a) {
+      for (int b = a + 1; b < nCh; ++b) {
+        const int ca = cntAB[(size_t)a * nCh + b], cb = cntAB[(size_t)b * nCh + a];
+        if (ca <= 0 && cb <= 0) continue;
+        const float tSym = (ca > 0 && cb > 0) ? 0.5f * (tailAB[(size_t)a * nCh + b] + tailAB[(size_t)b * nCh + a])
+                                              : (ca > 0 ? tailAB[(size_t)a * nCh + b] : tailAB[(size_t)b * nCh + a]);
+        if (!std::isfinite(tSym)) continue;
+        const float x = std::clamp(logitP0 + bayesGamma * (tSym - bayesTau), -20.f, 20.f);
+        const float w = 1.f / (1.f + expf(-x));
+        wAB[(size_t)a * nCh + b] = w;
+        wAB[(size_t)b * nCh + a] = w;
+        ++totalPairs;
+        if (w >= 0.5f) ++activePairs;
+        pairLog.push_back({ w, tSym, a, b });
+      }
+    }
+    int nHighCross = 0;
+    for (int a = 0; a < nCh; ++a) {
+      for (int ii : chTokList[a]) {
+        if (!isStdProt(ii)) continue;
+        float prodNot = 1.f;
+        for (int b = 0; b < nCh; ++b) {
+          if (b == a) continue;
+          const float z = zAll[(size_t)ii * nCh + b];
+          if (!std::isfinite(z) || z <= -1e20f) continue;
+          const float arg = std::clamp((z - bayesZ0) / bayesS0, -20.f, 20.f);
+          const float q = 1.f / (1.f + expf(-arg));
+          prodNot *= (1.f - wAB[(size_t)a * nCh + b] * q);
+        }
+        hCrossBayes[ii] = 1.f - prodNot;
+        if (hCrossBayes[ii] >= 0.80f) ++nHighCross;
+      }
+    }
+    if (trunkTomaTraceOn()) {
+      std::sort(pairLog.begin(), pairLog.end(), [](const auto& x, const auto& y) { return std::get<0>(x) > std::get<0>(y); });
+      fprintf(stderr, "[TRUNK_TOMA_BAYES] nCh=%d p0=%.2f active=%d/%d high80=%d top=[", nCh, p0, activePairs, totalPairs, nHighCross);
+      for (size_t k = 0; k < std::min<size_t>(4, pairLog.size()); ++k) {
+        fprintf(stderr, "%s(%d,%d):T=%.2f,w=%.2f", k ? " " : "", std::get<2>(pairLog[k]), std::get<3>(pairLog[k]),
+                std::get<1>(pairLog[k]), std::get<0>(pairLog[k]));
+      }
+      fprintf(stderr, "] bot=[");
+      const size_t bStart = pairLog.size() > 3 ? pairLog.size() - 3 : 0;
+      for (size_t k = bStart; k < pairLog.size(); ++k) {
+        fprintf(stderr, "%s(%d,%d):T=%.2f,w=%.2f", k > bStart ? " " : "", std::get<2>(pairLog[k]), std::get<3>(pairLog[k]),
+                std::get<1>(pairLog[k]), std::get<0>(pairLog[k]));
+      }
+      fprintf(stderr, "]\n");
+    }
+  }
+
+  // Build Pass-0 per-edge cost & per-residue pct scores (MSA-free) when pickMode >= 1
+  std::vector<float> edgeCost(n, 1.f);
+  std::vector<float> pctLoc(n, 0.f), pctIntra(n, 0.f), pass0Pct;
+  const bool usePass0 = needPass0;
+  if (usePass0) {
+    pass0Pct.assign(n, 0.f);
+    for (int a = 0; a < nCh; ++a) {
+      std::vector<int> stdToks, validEdges;
+      stdToks.reserve(chTokList[a].size());
+      validEdges.reserve(chTokList[a].size());
+      for (int ii : chTokList[a]) {
+        if (!isStdProt(ii)) continue;
+        stdToks.push_back(ii);
+        if (ii + 1 < n && isStdProt(ii + 1) && asymId[ii] == asymId[ii + 1] &&
+            std::isfinite(hErrP[ii]) && hErrP[ii] >= 0.f) {
+          validEdges.push_back(ii);
+        }
+      }
+      std::vector<float> epVal = hErrP;
+      if (normEloc && needIntra) {
+        for (int e : validEdges) {
+          const float i0 = (std::isfinite(hIntra[e]) && hIntra[e] > -1e20f) ? hIntra[e] : 0.f;
+          const float i1 = (std::isfinite(hIntra[e + 1]) && hIntra[e + 1] > -1e20f) ? hIntra[e + 1] : 0.f;
+          const float sc = std::max(0.5f * (i0 + i1), 1e-4f);
+          const float q = hErrP[e] / sc;
+          epVal[e] = std::isfinite(q) ? q : -1e30f;
+        }
+      }
+      std::vector<float> epPct(n, 0.f), esPct(n, 0.f);
+      rankPctSubset(validEdges, epVal, epPct);
+      if (wSingle > 0.f) rankPctSubset(validEdges, hErrS, esPct);
+      for (int e : validEdges) {
+        const float ec = (epPct[e] + wSingle * esPct[e]) / (1.f + wSingle);
+        edgeCost[e] = std::isfinite(ec) ? ec : 1.f;
+      }
+      std::vector<float> rawLoc(n, -1e30f);
+      for (int ii : stdToks) {
+        float m = 0.f;
+        if (ii > 0 && isStdProt(ii - 1) && asymId[ii - 1] == asymId[ii] &&
+            std::isfinite(hErrP[ii - 1]) && hErrP[ii - 1] >= 0.f) m = std::max(m, edgeCost[ii - 1]);
+        if (ii + 1 < n && isStdProt(ii + 1) && asymId[ii] == asymId[ii + 1] &&
+            std::isfinite(hErrP[ii]) && hErrP[ii] >= 0.f) m = std::max(m, edgeCost[ii]);
+        rawLoc[ii] = m;
+      }
+      rankPctSubset(stdToks, rawLoc, pctLoc);
+      if (needIntra) rankPctSubset(stdToks, hIntra, pctIntra);
+
+      std::vector<float> comb(n, -1e30f);
+      for (int ii : stdToks) {
+        float v = pctLoc[ii];
+        if (pickMode == 2 || pickMode == 3) {
+          if (dualMode == 0) {
+            v = std::max(pctIntra[ii], pctLoc[ii]);
+          } else if (dualMode == 1) {
+            v = wIntra * pctIntra[ii] + (1.f - wIntra) * pctLoc[ii];
+          } else if (dualMode == 2) {
+            v = 1.f - pctIntra[ii];   // pure exposed surface/CDR loops (bottom of h_intra)
+          } else if (dualMode == 3) {
+            // Exact two-tail h_intra: wIntra fraction top (buried core hubs) + (1 - wIntra) bottom (exposed CDR/loops)
+            const float qHi = (wIntra > 1e-4f) ? (1.f - (1.f - pctIntra[ii]) / wIntra) : -1e9f;
+            const float qLo = (1.f - wIntra > 1e-4f) ? (1.f - pctIntra[ii] / (1.f - wIntra)) : -1e9f;
+            v = std::max(qHi, qLo);
+          } else if (dualMode == 4) {
+            // 3-way balanced: core hubs (wHi) + exposed loops (wLo) + local pooling error (wLoc)
+            const float rem = std::max(0.f, 1.f - wLoc);
+            const float wHi = rem * wIntra, wLo = rem * (1.f - wIntra);
+            const float qHi = (wHi > 1e-4f) ? (1.f - (1.f - pctIntra[ii]) / wHi) : -1e9f;
+            const float qLo = (wLo > 1e-4f) ? (1.f - pctIntra[ii] / wLo) : -1e9f;
+            const float qLoc = (wLoc > 1e-4f) ? (1.f - (1.f - pctLoc[ii]) / wLoc) : -1e9f;
+            v = std::max({ qHi, qLo, qLoc });
+          } else {
+            // dualMode >= 5: exposed loops (wIntra) + local pooling error (1 - wIntra)
+            const float qLo = (wIntra > 1e-4f) ? (1.f - pctIntra[ii] / wIntra) : -1e9f;
+            const float qLoc = (1.f - wIntra > 1e-4f) ? (1.f - (1.f - pctLoc[ii]) / (1.f - wIntra)) : -1e9f;
+            v = std::max(qLo, qLoc);
+          }
+          if (pickMode == 3 && needChainPair && crossW > 0.f) {
+            const float cx = crossW * hCrossBayes[ii];
+            v = (dualMode == 1) ? (v + cx) : std::max(v, cx);
+          }
+        }
+        comb[ii] = std::isfinite(v) ? v : -1e30f;
+      }
+      rankPctSubset(stdToks, comb, pass0Pct);
+    }
+  }
+
+  std::vector<float> extPct;
+  const bool hasExt = (!usePass0) && loadTrunkExtScores(n, nStdProt, stdProtMask, extPct);
+  const std::vector<float>* activePct = usePass0 ? &pass0Pct : (hasExt ? &extPct : chainPct);
+  const bool usePct = (activePct && (int)activePct->size() == n);
+
+  // Dimensionless, 100% MSA-free per-chain convergence adaptivity using long-range variance fraction
+  // V_frac(i) = Var_j(z_sym) / E_j[||z_sym||^2] (|j-i| >= 6). Converged chains (V_frac >= HI) keep
+  // full speed (keep=0.20, full passes); unconverged shallow/hard chains smoothly ramp keep -> KMAX
+  // and cap merged passes to MAXP when token-weighted meanRisk >= PTHR. (AF3_TRUNK_TOMA_ADAPT=0 disables.)
+  static const int adaptMode = getenv("AF3_TRUNK_TOMA_ADAPT") ? atoi(getenv("AF3_TRUNK_TOMA_ADAPT")) : 3;
+  static const float adaptLo = getenv("AF3_TRUNK_TOMA_ADAPT_LO") ? (float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_LO")) : 0.24f;
+  static const float adaptHi = getenv("AF3_TRUNK_TOMA_ADAPT_HI") ? (float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_HI")) : 0.31f;
+  static const float adaptKMax = getenv("AF3_TRUNK_TOMA_ADAPT_KMAX") ? std::clamp((float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_KMAX")), 0.2f, 1.0f) : 1.0f;
+  static const int adaptMaxP = getenv("AF3_TRUNK_TOMA_ADAPT_MAXP") ? atoi(getenv("AF3_TRUNK_TOMA_ADAPT_MAXP")) : 1;
+  static const float adaptPThr = getenv("AF3_TRUNK_TOMA_ADAPT_PTHR") ? (float)atof(getenv("AF3_TRUNK_TOMA_ADAPT_PTHR")) : 0.40f;
+  std::vector<float> chainKeep(std::max(1, nCh), keep);
+  std::vector<float> chainRisk(std::max(1, nCh), 0.f);
+  if (adaptMode > 0 && needIntra && nCh > 0) {
+    double rSum = 0.0, wSum = 0.0;
+    for (int a = 0; a < nCh; ++a) {
+      std::vector<float> vstat;
+      vstat.reserve(chTokList[a].size());
+      for (int ii : chTokList[a]) {
+        if (!isStdProt(ii)) continue;
+        const float hiV = (ii < (int)hIntra.size() && std::isfinite(hIntra[ii]) && hIntra[ii] > -1e20f) ? hIntra[ii] : -1.f;
+        const float bgV = (ii < (int)hBg.size() && std::isfinite(hBg[ii]) && hBg[ii] > 1e-4f) ? hBg[ii] : -1.f;
+        const float vaV = (ii < (int)hVar.size() && std::isfinite(hVar[ii]) && hVar[ii] >= 0.f) ? hVar[ii] : -1.f;
+        if (adaptMode == 1) { if (hiV >= 0.f) vstat.push_back(hiV); }
+        else if (adaptMode == 2) { if (hiV >= 0.f && bgV > 0.f) vstat.push_back(hiV / bgV); }
+        else { if (vaV >= 0.f && bgV > 0.f) vstat.push_back(vaV / bgV); }
+      }
+      if (vstat.empty()) continue;
+      std::nth_element(vstat.begin(), vstat.begin() + vstat.size() / 2, vstat.end());
+      const float stat = vstat[vstat.size() / 2];
+      const float r = std::clamp((adaptHi - stat) / std::max(adaptHi - adaptLo, 1e-6f), 0.f, 1.f);
+      chainRisk[a] = r;
+      chainKeep[a] = keep + r * (adaptKMax - keep);
+      rSum += (double)r * (double)vstat.size();
+      wSum += (double)vstat.size();
+    }
+    const float meanRisk = (wSum > 0.0) ? (float)(rSum / wSum) : 0.f;
+    if (adaptMaxP >= 0 && meanRisk >= adaptPThr) p.effPasses = std::min(ttPasses, adaptMaxP);
+    if (trunkTomaTraceOn()) {
+      fprintf(stderr, "[TRUNK_TOMA_ADAPT] mode=%d meanRisk=%.3f effPasses=%d lo=%.2f hi=%.2f\n",
+              adaptMode, meanRisk, p.effPasses, adaptLo, adaptHi);
+    }
+  }
+
+  auto isBaseProt = [&](int i) -> bool {
+    if (shortMax > 0 && asymLen[asymId[i]] <= shortMax) return true;
+    if (usePass0 && pickMode == 4) {
+      if (needIntra && corePin > 0.f && pctIntra[i] >= (1.f - corePin)) return true;
+      if (needIntra && loopPin > 0.f && pctIntra[i] <= loopPin) return true;
+      return false;
+    }
+    if (usePct) {
+      const int cid = (i < (int)hCidOf.size()) ? hCidOf[i] : -1;
+      const float effK = (cid >= 0 && cid < (int)chainKeep.size()) ? chainKeep[cid] : keep;
+      if (effK >= 0.9999f) return true;
+      const float pct = (*activePct)[i];
+      if (pct >= 0.9999f || pct >= (1.f - effK)) return true;
+    }
+    return false;
+  };
+
+  // Explicit cross-chain anchor pinning (either Bayesian threshold bayesPin or fixed anchorPct quota)
+  std::vector<uint8_t> isAnchor(n, 0u);
+  int nAnchors = 0;
+  if (needChainPair && bayesPin > 0.f) {
+    for (int a = 0; a < nCh; ++a) {
+      std::vector<std::pair<float, int>> cand;
+      for (int ii : chTokList[a]) {
+        if (!isStdProt(ii) || !std::isfinite(hCrossBayes[ii]) || hCrossBayes[ii] < bayesPin) continue;
+        if (anchorExclProt && isBaseProt(ii)) continue;
+        cand.push_back({ hCrossBayes[ii], ii });
+      }
+      const int maxCap = std::max(1, (int)lroundf(bayesCap * (float)chTokList[a].size()));
+      const int kPin = std::min((int)cand.size(), maxCap);
+      if (kPin > 0) {
+        if ((int)cand.size() > kPin) {
+          std::nth_element(cand.begin(), cand.begin() + kPin, cand.end(), [](const auto& x, const auto& y) {
+            return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
+          });
+        }
+        for (int kk = 0; kk < kPin; ++kk) { isAnchor[cand[kk].second] = 1u; ++nAnchors; }
+      }
+    }
+  } else if (anchorPct > 0 && liveGpuOk && nCh >= 2) {
+    if (needChainPair) {
+      const std::vector<float>& ancScore = (anchorMode >= 2) ? hCrossBayes : hCrossFlatPct;
+      for (int a = 0; a < nCh; ++a) {
+        const auto& toksA = chTokList[a];
+        std::vector<std::pair<float, int>> cand;
+        cand.reserve(toksA.size());
+        for (int ii : toksA) {
+          if (!isStdProt(ii) || !std::isfinite(ancScore[ii]) || ancScore[ii] <= 0.f) continue;
+          if (anchorExclProt && isBaseProt(ii)) continue;
+          cand.push_back({ ancScore[ii], ii });
+        }
+        const int kAnc = std::min((int)cand.size(), (int)lroundf((float)anchorPct * (float)toksA.size() / 100.f));
+        if (kAnc > 0) {
+          std::nth_element(cand.begin(), cand.begin() + kAnc, cand.end(), [](const auto& x, const auto& y) {
+            return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
+          });
+          for (int kk = 0; kk < kAnc; ++kk) { isAnchor[cand[kk].second] = 1u; ++nAnchors; }
+        }
+      }
+    } else if (needGlobalCross) {
+      std::vector<std::pair<float, int>> cand;
+      cand.reserve(n);
+      for (int ii = 0; ii < n; ++ii) {
+        if (!isStdProt(ii) || !std::isfinite(hCrossG[ii]) || hCrossG[ii] <= -1e20f) continue;
+        if (anchorExclProt && isBaseProt(ii)) continue;
+        cand.push_back({ hCrossG[ii], ii });
+      }
+      const int kAnc = std::min((int)cand.size(), (anchorPct * n) / 100);
+      if (kAnc > 0) {
+        std::nth_element(cand.begin(), cand.begin() + kAnc, cand.end(), [](const auto& a, const auto& b) {
+          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        for (int kk = 0; kk < kAnc; ++kk) isAnchor[cand[kk].second] = 1u;
+        nAnchors = kAnc;
+      }
+    }
+  }
+  p.nAnchors = nAnchors;
+  p.pickMode = usePass0 ? pickMode : 0;
+
+  auto isProt = [&](int i) -> bool { return isAnchor[i] != 0u || isBaseProt(i); };
+
+  auto uploadPhase = [&](const std::vector<int>& gs, const std::vector<int>& gl, const std::vector<int>& t2m,
+                         int mergedGroups, int singles, int phaseIdx, TrunkTomaPhase& outPh) -> bool {
+    const int nm = (int)gs.size();
+    const int minNm = std::max(FUSED_WIDE_MIN_TOKENS, h90TriMin());
+    if (nm < minNm || nm >= n || mergedGroups < 4) return false;
+    outPh.d_gs  = trunkTomaDevEnsure(phaseIdx, 0, (size_t)nm);
+    outPh.d_gl  = trunkTomaDevEnsure(phaseIdx, 1, (size_t)nm);
+    outPh.d_t2m = trunkTomaDevEnsure(phaseIdx, 2, (size_t)n);
+    CK(cudaMemcpyAsync(outPh.d_gs,  gs.data(),  (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(outPh.d_gl,  gl.data(),  (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(outPh.d_t2m, t2m.data(), (size_t)n  * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    outPh.nm = nm; outPh.groups = mergedGroups; outPh.singles = singles; outPh.ready = true;
+    return true;
+  };
+
+  auto buildPhase = [&](int phaseShift, int phaseIdx, TrunkTomaPhase& outPh) -> bool {
+    std::vector<int> gs, gl, t2m(n, 0);
+    gs.reserve(n); gl.reserve(n);
+    int mergedGroups = 0, singles = 0;
+    for (int i = 0; i < n;) {
+      if (!isStdProt(i)) {
+        t2m[i] = (int)gs.size(); gs.push_back(i); gl.push_back(1); ++singles; ++i; continue;
+      }
+      int segEnd = i + 1;
+      const int ch = asymId[i];
+      while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+      int pos = i, pEnd = segEnd;
+      if (segEnd - i >= 2) {
+        t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos;
+        pEnd = segEnd - 1;
+      }
+      while (pos < pEnd) {
+        if (isProt(pos)) {
+          t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos; continue;
+        }
+        int runEnd = pos + 1;
+        while (runEnd < pEnd && !isProt(runEnd)) ++runEnd;
+        int lead = phaseShift;
+        while (lead >= 2 && pos + 1 < runEnd) {
+          const int id = (int)gs.size();
+          gs.push_back(pos); gl.push_back(2);
+          t2m[pos] = id; t2m[pos + 1] = id;
+          ++mergedGroups; pos += 2; lead -= 2;
+        }
+        while (lead > 0 && pos < runEnd) {
+          t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos; --lead;
+        }
+        while (g > 2 && pos + g <= runEnd) {
+          const int id = (int)gs.size();
+          gs.push_back(pos); gl.push_back(g);
+          for (int d = 0; d < g; ++d) t2m[pos + d] = id;
+          ++mergedGroups; pos += g;
+        }
+        if (useTriple && g > 2 && runEnd - pos == 3) {
+          const int id = (int)gs.size();
+          gs.push_back(pos); gl.push_back(3);
+          t2m[pos] = id; t2m[pos + 1] = id; t2m[pos + 2] = id;
+          ++mergedGroups; pos += 3;
+        }
+        while (pos + 2 <= runEnd) {
+          const int id = (int)gs.size();
+          gs.push_back(pos); gl.push_back(2);
+          t2m[pos] = id; t2m[pos + 1] = id;
+          ++mergedGroups; pos += 2;
+        }
+        while (pos < runEnd) {
+          t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos;
+        }
+      }
+      while (pos < segEnd) {
+        t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos;
+      }
+      i = segEnd;
+    }
+    return uploadPhase(gs, gl, t2m, mergedGroups, singles, phaseIdx, outPh);
+  };
+
+  // Exact 1D greedy min-error adjacent merging for pickMode == 4
+  auto buildGreedyPhase = [&](const std::vector<uint8_t>* penEdges, std::vector<uint8_t>* outMergedEdges,
+                              int phaseIdx, TrunkTomaPhase& outPh) -> bool {
+    std::vector<int> gs, gl, t2m(n, 0);
+    gs.reserve(n); gl.reserve(n);
+    if (outMergedEdges) outMergedEdges->assign(n, 0u);
+    int mergedGroups = 0, singles = 0;
+    const float extraKeep = std::max(0.f, keep - (needIntra ? corePin : 0.f));
+    const float targetFrac = (1.f / (float)g) + (1.f - 1.f / (float)g) * extraKeep;
+    for (int i = 0; i < n;) {
+      if (!isStdProt(i)) {
+        t2m[i] = (int)gs.size(); gs.push_back(i); gl.push_back(1); ++singles; ++i; continue;
+      }
+      int segEnd = i + 1;
+      const int ch = asymId[i];
+      while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+      int pos = i, pEnd = segEnd;
+      if (segEnd - i >= 2) {
+        t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos;
+        pEnd = segEnd - 1;
+      }
+      while (pos < pEnd) {
+        if (isProt(pos)) {
+          t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos; continue;
+        }
+        int runEnd = pos + 1;
+        while (runEnd < pEnd && !isProt(runEnd)) ++runEnd;
+        const int rLen = runEnd - pos;
+        if (rLen < 2) {
+          t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; pos = runEnd; continue;
+        }
+        std::vector<int> glen(rLen, 1), prevH(rLen, -1), nextH(rLen, -1);
+        std::vector<uint8_t> alive(rLen, 1u);
+        for (int k = 0; k < rLen; ++k) { prevH[k] = k - 1; nextH[k] = (k + 1 < rLen) ? (k + 1) : -1; }
+        using Item = std::tuple<float, int, int>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> pq;
+        for (int k = 0; k + 1 < rLen; ++k) {
+          const int e = pos + k;
+          const float ec = std::isfinite(edgeCost[e]) ? edgeCost[e] : 1.f;
+          const float c = ec + ((penEdges && (*penEdges)[e]) ? 10.f : 0.f);
+          pq.push({ c, k, k + 1 });
+        }
+        const int targetGroups = std::max(1, (int)ceilf((float)rLen * targetFrac));
+        int curGroups = rLen;
+        while (curGroups > targetGroups && !pq.empty()) {
+          auto [cost, lh, rh] = pq.top(); pq.pop();
+          if (!alive[lh] || !alive[rh] || nextH[lh] != rh) continue;
+          const int nl = glen[lh] + glen[rh];
+          if (nl > g) continue;
+          const int e = pos + rh - 1;
+          if (outMergedEdges) (*outMergedEdges)[e] = 1u;
+          glen[lh] = nl;
+          alive[rh] = 0u;
+          const int nr = nextH[rh];
+          nextH[lh] = nr;
+          if (nr >= 0) prevH[nr] = lh;
+          --curGroups;
+          if (nr >= 0 && glen[lh] + glen[nr] <= g) {
+            const int er = pos + nr - 1;
+            const float ecr = std::isfinite(edgeCost[er]) ? edgeCost[er] : 1.f;
+            const float cr = ecr + ((penEdges && (*penEdges)[er]) ? 10.f : 0.f) + 0.05f * (float)(glen[lh] - 1);
+            pq.push({ cr, lh, nr });
+          }
+          if (prevH[lh] >= 0 && glen[prevH[lh]] + glen[lh] <= g) {
+            const int el = pos + lh - 1;
+            const float ecl = std::isfinite(edgeCost[el]) ? edgeCost[el] : 1.f;
+            const float cl = ecl + ((penEdges && (*penEdges)[el]) ? 10.f : 0.f) + 0.05f * (float)(glen[lh] - 1);
+            pq.push({ cl, prevH[lh], lh });
+          }
+        }
+        for (int h = 0; h >= 0; h = nextH[h]) {
+          const int id = (int)gs.size();
+          gs.push_back(pos + h); gl.push_back(glen[h]);
+          for (int d = 0; d < glen[h]; ++d) t2m[pos + h + d] = id;
+          if (glen[h] > 1) ++mergedGroups; else ++singles;
+        }
+        pos = runEnd;
+      }
+      while (pos < segEnd) {
+        t2m[pos] = (int)gs.size(); gs.push_back(pos); gl.push_back(1); ++singles; ++pos;
+      }
+      i = segEnd;
+    }
+    return uploadPhase(gs, gl, t2m, mergedGroups, singles, phaseIdx, outPh);
+  };
+
+  static const bool identityMode = getenv("AF3_TRUNK_TOMA_IDENTITY") && atoi(getenv("AF3_TRUNK_TOMA_IDENTITY")) != 0;
+  if (identityMode) {
+    std::vector<int> gs(n), gl(n, 1), t2m(n);
+    for (int i = 0; i < n; ++i) { gs[i] = i; t2m[i] = i; }
+    auto uploadId = [&](int phaseIdx, TrunkTomaPhase& outPh) {
+      outPh.d_gs  = trunkTomaDevEnsure(phaseIdx, 0, (size_t)n);
+      outPh.d_gl  = trunkTomaDevEnsure(phaseIdx, 1, (size_t)n);
+      outPh.d_t2m = trunkTomaDevEnsure(phaseIdx, 2, (size_t)n);
+      CK(cudaMemcpyAsync(outPh.d_gs,  gs.data(),  (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(outPh.d_gl,  gl.data(),  (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(outPh.d_t2m, t2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      outPh.nm = n; outPh.groups = 0; outPh.singles = n; outPh.ready = true;
+    };
+    uploadId(0, p.ph[0]);
+    if (wantStagger) { uploadId(1, p.ph[1]); p.staggerReady = true; }
+    p.g = 1; p.keep = 1.f; p.effPasses = -1; p.ready = true; p.reason = "identity";
+    if (trunkTomaTraceOn()) {
+      fprintf(stderr, "[TRUNK_TOMA_INIT] n=%d -> nm=%d/%d (100.0%%) pick=identity g=1 stagger=%d p0=%d passes=%d nProtEnt=%d nProtCh=%d\n",
+              n, p.ph[0].nm, p.staggerReady ? p.ph[1].nm : p.ph[0].nm, (int)p.staggerReady, trunkTomaP0Env(), ttPasses, p.nProtEnt, p.nProtChains);
+    }
+    return;
+  }
+
+  if (usePass0 && pickMode == 4) {
+    std::vector<uint8_t> ph0Merged;
+    if (!buildGreedyPhase(nullptr, &ph0Merged, 0, p.ph[0])) { p.reason = "too_few_groups"; return; }
+    if (wantStagger) p.staggerReady = buildGreedyPhase(&ph0Merged, nullptr, 1, p.ph[1]);
+  } else {
+    if (!buildPhase(0, 0, p.ph[0])) { p.reason = "too_few_groups"; return; }
+    if (wantStagger) {
+      const int oddShift = std::max(1, g / 2);
+      p.staggerReady = buildPhase(oddShift, 1, p.ph[1]);
+    }
+  }
+  p.g = g; p.keep = keep; p.ready = true; p.reason = "ok";
+  if (trunkTomaTraceOn()) {
+    fprintf(stderr, "[TRUNK_TOMA_INIT] n=%d -> nm=%d/%d (%.1f%%) pick=%d g=%d triple=%d stagger=%d keep=%.2f p0=%d passes=%d anchors=%d(%.1f%%) ext=%d nProtEnt=%d nProtCh=%d maxEnt=%d hasNA=%d\n",
+            n, p.ph[0].nm, p.staggerReady ? p.ph[1].nm : p.ph[0].nm, 100.0 * p.ph[0].nm / n,
+            p.pickMode, g, (int)useTriple, (int)p.staggerReady, keep, trunkTomaP0Env(), ttPasses,
+            nAnchors, 100.0 * nAnchors / n, (int)hasExt, p.nProtEnt, p.nProtChains, maxEnt, (int)hasNA);
+  }
+}
+
 template <class T>
 void pairformerBlock(Trunk& t, int k, const std::string& nextB = "") {
   if (sharded(t)) {        // several GPUs: this rank's slab
@@ -6120,8 +7323,98 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+  const int ttPhIdx = (TRUNK_TOMA_PLAN.staggerReady && (TRUNK_TOMA_PHASE & 1)) ? 1 : 0;
+  const TrunkTomaPhase& ttCur = TRUNK_TOMA_PLAN.ph[ttPhIdx];
+  const bool ttActive = std::is_same_v<T, half> && TRUNK_TOMA_PASS && TRUNK_TOMA_PLAN.ready && ttCur.ready &&
+                        TRUNK_TOMA_PLAN.n == t.n && t.p16 && t.C == 128 && !sharded(t) && !TIGHT_STACK &&
+                        !shortPair(pairs, t.C) && k == 0;
+  static const int ttB0Env = getenv("AF3_TRUNK_TOMA_B0") ? atoi(getenv("AF3_TRUNK_TOMA_B0")) : 0;
+  static const int ttB1Env = getenv("AF3_TRUNK_TOMA_B1") ? atoi(getenv("AF3_TRUNK_TOMA_B1")) : 999;
+  const int ttB0 = ttActive ? std::clamp(ttB0Env, 0, blocks_) : blocks_;
+  const int ttB1 = ttActive ? std::clamp(ttB1Env, ttB0, blocks_) : blocks_;
+  const bool ttUse = ttActive && (ttB1 > ttB0);
+
+  int ttOrigN = t.n;
+  float *ttOrigPair = t.pair, *ttOrigSingle = t.single;
+  float *ttOrigPairMask = t.pairMask, *ttOrigSeqMask = t.seqMask;
+  float *ttPm = nullptr, *ttPm0 = nullptr, *ttSm = nullptr, *ttSm0 = nullptr;
+  bool ttInMerged = false, ttSavedStFork = ST_FORK;
+  struct TrunkTomaFieldGuard {
+    Trunk& tr;
+    int origN;
+    float *origPair, *origSingle, *origPairMask, *origSeqMask;
+    bool& inMerged;
+    bool& savedStFork;
+    ~TrunkTomaFieldGuard() {
+      if (inMerged) {
+        TOMA_MULT_SQRT = nullptr; TOMA_MULT_LOG2 = nullptr; TOMA_MULT_LN = nullptr;
+        tr.n = origN; tr.pair = origPair; tr.single = origSingle;
+        tr.pairMask = origPairMask; tr.seqMask = origSeqMask;
+        ST_FORK = savedStFork;
+        if (GEOM_N != origN) geomEnter(origN);
+        inMerged = false;
+      }
+    }
+  } ttFieldGuard{ t, ttOrigN, ttOrigPair, ttOrigSingle, ttOrigPairMask, ttOrigSeqMask, ttInMerged, ttSavedStFork };
+
+  auto ttEnterMerged = [&]() {
+    gout90::FUSE_TIN8 = {};
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    tin90::stLateFlush();
+    ttSavedStFork = ST_FORK;
+    ST_FORK = false; singleTrackJoin();
+    ttInMerged = true;
+    const int nm = ttCur.nm;
+    const size_t pm = (size_t)nm * nm;
+    ttPm = scratchNamed<float>("tt.pair", pm * t.C / 2);
+    ttPm0 = scratchNamed<float>("tt.pair0", pm * t.C / 2);
+    ttSm = scratchNamed<float>("tt.single", (size_t)nm * t.Cs);
+    ttSm0 = scratchNamed<float>("tt.single0", (size_t)nm * t.Cs);
+    float* ttSeq = scratchNamed<float>("tt.seq", nm);
+    float* ttPmask = scratchNamed<float>("tt.pmask", pm);
+    static const bool ttMultW = !(getenv("AF3_TRUNK_TOMA_MULTW") && !atoi(getenv("AF3_TRUNK_TOMA_MULTW")));
+    if (ttMultW) {
+      float* mwSqrt = scratchNamed<float>("tt.mw.sqrt", nm);
+      float* mwLog2 = scratchNamed<float>("tt.mw.log2", nm);
+      float* mwLn   = scratchNamed<float>("tt.mw.ln", nm);
+      trunkTomaBuildMultWeightsLiveK<<<blocks(nm), 256, 0, STREAM>>>(ttCur.d_gs, ttCur.d_gl, ttOrigSeqMask, mwSqrt, mwLog2, mwLn, nm);
+      TOMA_MULT_SQRT = mwSqrt; TOMA_MULT_LOG2 = mwLog2; TOMA_MULT_LN = mwLn;
+    } else {
+      TOMA_MULT_SQRT = nullptr; TOMA_MULT_LOG2 = nullptr; TOMA_MULT_LN = nullptr;
+    }
+    WITH_P16(trunkTomaPoolPairK<PT><<<blocks(pm * 16), 256, 0, STREAM>>>(
+        reinterpret_cast<const PT*>(ttOrigPair), reinterpret_cast<PT*>(ttPm), reinterpret_cast<PT*>(ttPm0),
+        ttCur.d_gs, ttCur.d_gl, ttOrigN, nm));
+    trunkTomaPoolSingleK<<<blocks((size_t)nm * t.Cs), 256, 0, STREAM>>>(
+        ttOrigSingle, ttSm, ttSm0, ttCur.d_gs, ttCur.d_gl, nm, t.Cs);
+    trunkTomaMaskK<<<blocks(pm), 256, 0, STREAM>>>(
+        ttOrigSeqMask, ttOrigPairMask, ttSeq, ttPmask, ttCur.d_gs, ttCur.d_gl, ttOrigN, nm);
+    t.n = nm; t.pair = ttPm; t.single = ttSm; t.pairMask = ttPmask; t.seqMask = ttSeq;
+    geomEnter(nm);
+  };
+  auto ttExitMerged = [&]() {
+    gout90::FUSE_TIN8 = {};
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    tin90::stLateFlush();
+    ST_FORK = false; singleTrackJoin();
+    TOMA_MULT_SQRT = nullptr; TOMA_MULT_LOG2 = nullptr; TOMA_MULT_LN = nullptr;
+    const int nm = ttCur.nm;
+    t.n = ttOrigN; t.pair = ttOrigPair; t.single = ttOrigSingle; t.pairMask = ttOrigPairMask; t.seqMask = ttOrigSeqMask;
+    geomEnter(ttOrigN);
+    static const float ttAlpha = getenv("AF3_TRUNK_TOMA_ALPHA") ? (float)atof(getenv("AF3_TRUNK_TOMA_ALPHA")) : 1.0f;
+    WITH_P16(trunkTomaUnpoolPairK<PT><<<blocks(pairs * 16), 256, 0, STREAM>>>(
+        reinterpret_cast<PT*>(ttOrigPair), reinterpret_cast<const PT*>(ttPm), reinterpret_cast<const PT*>(ttPm0),
+        ttCur.d_t2m, ttCur.d_gl, ttOrigN, nm, ttAlpha));
+    trunkTomaUnpoolSingleK<<<blocks((size_t)ttOrigN * t.Cs), 256, 0, STREAM>>>(
+        ttOrigSingle, ttSm, ttSm0, ttCur.d_t2m, ttCur.d_gl, ttOrigN, t.Cs, ttAlpha);
+    ST_FORK = ttSavedStFork;
+    ttInMerged = false;
+  };
+
   for (; k < blocks_; ++k) {
-    if (k == fl90::PV_BLK_SAFE && !tight && !fl90::PV_HACC_OFF && PAIR16 && !sharded(t)) {      // (#858)
+    if (ttUse && k == ttB0 && !ttInMerged) ttEnterMerged();
+    if (ttUse && k == ttB1 && ttInMerged) ttExitMerged();
+    if (!ttInMerged && k == fl90::PV_BLK_SAFE && !tight && !fl90::PV_HACC_OFF && PAIR16 && !sharded(t)) {      // (#858)
       const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
       fl90::PV_HACC_OFF = true;
       pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
@@ -6129,18 +7422,19 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       scheduleSingleTrack<T>(t.pair, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
       continue;
     }
-    if (k == fl90::PV_BLK_LOOK && !tight && pairformerBlockLooked<T>(t, k)) continue;      // (#848)
+    if (!ttInMerged && k == fl90::PV_BLK_LOOK && !tight && pairformerBlockLooked<T>(t, k)) continue;      // (#848)
     // (#857) 16-bit above 1,024 tokens: the last block's pair attention with 16x the numerator's room (no #195), as the confidence head's last block
     // (common.cuh CONF_LAST_BLOCK): every protein job that lost its trunk overflowed first in this block, identical chains from 1,200 tokens on.
     // No time on clean folds (1,200 / 1,400). AF3_TRUNK_GUARD=<n>: above n tokens; =0: off
     static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
     const bool was = fl90::CONF_LAST_BLOCK;
     fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
-    const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
+    const bool canFuseNext = (k + 1 < blocks_) && (!ttUse || (k + 1 != ttB0 && k + 1 != ttB1)) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
     const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     COV_BLOCK = k; pairformerBlock<T>(t, k, nextB); COV_BLOCK = -1;
     fl90::CONF_LAST_BLOCK = was;
   }
+  if (ttInMerged) ttExitMerged();
   gout90::FUSE_TIN8 = {};
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
   tin90::stLateFlush();
