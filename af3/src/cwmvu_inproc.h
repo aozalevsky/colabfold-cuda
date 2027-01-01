@@ -16,10 +16,10 @@ struct Config {
   int mode = 0;              // AF3_CWMVU: 0=off, 1=in-proc CW-MVU + adaptive sched, 2=GPU per-bead RePaint release
   int iters = 700;           // AF3_CWMVU_ITERS (total L-BFGS iterations across 7 annealing stages)
   int restarts = 2;          // AF3_CWMVU_RESTARTS (1..5 concurrent restarts)
-  int nFine = 36;            // AF3_CWMVU_NFINE (fine steps below splitAt)
-  int nFineLarge = 42;       // AF3_CWMVU_NFINE_LARGE (fine steps for N>=largeCut or nucleic complexes)
+  int nFine = 24;            // AF3_CWMVU_NFINE (fine steps below splitAt)
+  int nFineLarge = 28;       // AF3_CWMVU_NFINE_LARGE (fine steps for N>=largeCut or nucleic complexes)
   int largeCut = 1100;       // AF3_CWMVU_LARGE_CUT (token threshold for nFineLarge)
-  float splitAt = 2.4f;      // AF3_CWMVU_SPLIT_AT (0=uniform geometric, >0=two-segment geometric split at splitAt A)
+  float splitAt = 1.0f;      // AF3_CWMVU_SPLIT_AT (0=uniform geometric, >0=two-segment geometric split at splitAt A)
   float coarseRate = 2.2f;   // AF3_CWMVU_COARSE_RATE (steps per unit ln(sigma0/splitAt) above splitAt)
   int minSteps = 12;         // AF3_CWMVU_MIN_STEPS
   int maxSteps = 80;         // AF3_CWMVU_MAX_STEPS
