@@ -68,14 +68,19 @@ namespace f8a { inline unsigned* pvHaccAcquire(); }
 // 8/16-byte vectorised loads and stores for K % 4 == 0 (C 384/512 in bf16 or float: opendde lnPlaneK<384> 9.3 -> 7.7 ms,
 // intellifold2 lnPlaneK<512> 43.7 -> 41.4 ms on 5CAJ)
 // E8 (C a multiple of 128): the plane written e4m3 at x16, a byte an element - tinw90's operand, with no f16 plane between
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+// (LF_DDE_LN_PAGE_SM89: the body below is an inlined function of a page's first row. lnPlaneK, after it, keeps its argument
+//  list and calls it with 0; lnPlanePageK passes the page's.)
+template <int C, class PT, bool TR, bool E8>
+__device__ __forceinline__ void
+lnPlaneRows(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
+            const float* __restrict__ of, const size_t origin)
+#else
 template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
-         const float* __restrict__ of
-#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
-         , size_t pageBase = 0
+         const float* __restrict__ of)
 #endif
-         )
 #if LF_OWN(1)
 {
 #if defined(LF_KSHARD)
@@ -88,9 +93,7 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
   size_t q = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5), pp = (size_t)np * np;
   int lane = threadIdx.x & 31;
   // Keep q local for the FP16 destination. Only the input coordinates move.
-#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
-  const size_t origin = pageBase;
-#else
+#if !(LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU))
   constexpr size_t origin = 0;
 #endif
   if (q + origin >= pp) return;
@@ -217,6 +220,27 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
 }
 #else
 ;
+#endif
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+template <int C, class PT, bool TR = false, bool E8 = false>
+__global__ void __launch_bounds__(256, 6)
+lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
+         const float* __restrict__ of)
+#if LF_OWN(1)
+{ lnPlaneRows<C, PT, TR, E8>(pair, out, n, np, sc, of, 0); }
+#else
+;
+#endif
+// rows pageBase on of the plane, into out from its start (triInGemm()'s row pages)
+template <int C, class PT, bool TR>
+__global__ void __launch_bounds__(256, 6)
+lnPlanePageK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
+             const float* __restrict__ of, size_t pageBase)
+#if LF_OWN(1)
+{ lnPlaneRows<C, PT, TR, false>(pair, out, n, np, sc, of, pageBase); }
+#else
+;
+#endif
 #endif
 
 // shared layouts: the A stage [128 rows][32 k] halves, 64-byte rows, chunk ^ ((row >> 1) & 3); the B stage
@@ -449,14 +473,18 @@ inline unsigned* tgH16Acquire() {
 }
 #endif
 #endif
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+// (as lnPlaneK: the body is an inlined function of a page's first row, and triInGemmK and triInGemmPageK follow it)
+template <int C, class TA, bool TR, bool HACC>
+__device__ __forceinline__ void triInGemmRows(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb, unsigned* pvOvf, const size_t origin)
+#else
 template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
-    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr
-#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
-    , size_t pageBase = 0
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
 #endif
-    )
 #if LF_OWN(2)
 {
   if constexpr ((HACC && LF_NEVER_TG_H16) ||                    // (tgH16Acquire())
@@ -476,9 +504,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
   const int ti = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % ntLive);   // the column tile (fastest: a row tile's run together)
   const int t = ti < liveAb ? ti : NAB + (ti - liveAb);
   // Both operand planes, mask and gate retain full padded coordinates.
-#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
-  const size_t origin = pageBase;
-#else
+#if !(LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU))
   constexpr size_t origin = 0;
 #endif
   const size_t pp = (size_t)np * np, row0 = origin + (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
@@ -631,6 +657,27 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #else
 ;
 #endif
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+template <int C, class TA, bool TR = false, bool HACC = false>
+__global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
+#if LF_OWN(2)
+{ triInGemmRows<C, TA, TR, HACC>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, pvOvf, 0); }
+#else
+;
+#endif
+// the rows of X's page: X holds rows pageBase on of the plane from its start (triInGemm()'s row pages)
+template <int C, class TA, bool TR>
+__global__ void __launch_bounds__(128) triInGemmPageK(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb, size_t pageBase)
+#if LF_OWN(2)
+{ triInGemmRows<C, TA, TR, false>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, pageBase); }
+#else
+;
+#endif
+#endif
 
 #include "widegemm80.cuh"
 
@@ -751,12 +798,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       auto runPages = [&](auto dir) {
         constexpr bool TR = decltype(dir)::value;
         static LF_TLS bool attr = false;
-        if (!attr) { smemAttr((triInGemmK<C, TA, TR>), (int)smem); attr = true; }
+        if (!attr) { smemAttr((triInGemmPageK<C, TA, TR>), (int)smem); attr = true; }
         for (size_t q = 0; q < pp;) {
           const size_t r = pp - q < page + page / 2 ? pp - q : page;
-          lnPlaneK<C, __nv_bfloat16, TR><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of, q);
+          lnPlanePageK<C, __nv_bfloat16, TR><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of, q);
           const dim3 pg((unsigned)ntLive, (unsigned)((r + 127) / 128));
-          triInGemmK<C, TA, TR><<<pg, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, q);
+          triInGemmPageK<C, TA, TR><<<pg, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, q);
           q += r;
         }
       };
