@@ -2822,7 +2822,14 @@ inline int trunkLate16() {
   static const int k = [] { const char* e = LF_TRUNK_LATE16 ? getenv("LF_TRUNK_LATE16") : nullptr; return e ? atoi(e) : 0; }();
   return k;
 }
-inline bool fp8Tensor() {
+// (...from the process's fold number LF_TRUNK_LATE16_FROM on, 1 by default: a fold after ordinary ones, for checks)
+inline int trunkLate16From() {
+  static const int k = [] { const char* e = LF_TRUNK_LATE16 ? getenv("LF_TRUNK_LATE16_FROM") : nullptr; return e ? atoi(e) : 1; }();
+  return k;
+}
+inline int TRUNK_FOLD_NO = 0;
+// (the process's answer, which a static may keep; fp8Tensor()'s follows FP8_HOLD)
+inline bool fp8TensorProc() {
   static const bool on = [] {
     // (--f32, the float32 reference arm: no FP8 form, whatever path asks - not only the 16-bit ones that call this today)
     if (proc().noFp8 || proc().f32 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
@@ -2836,8 +2843,9 @@ inline bool fp8Tensor() {
     // gain not enough), AF2 3.39 -> 2.77 s, ESMFold2's trunk 1.44 -> 1.41 s
     return ccOf() >= 89 && ccOf() != 90;
   }();
-  return on && !FP8_HOLD;
+  return on;
 }
+inline bool fp8Tensor() { return fp8TensorProc() && !FP8_HOLD; }
 // A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
 // (The probe's launch bound tells the host which build it is, without a launch)
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)

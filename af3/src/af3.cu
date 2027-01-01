@@ -2798,8 +2798,8 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRUNK_LATE16
       // (test: the fold's last trunkLate16() passes in the 16-bit forms. The first of them runs eagerly, as a fold's first pass does,
       // and the passes after it take a new graph)
-      if (pass == 0) FP8_HOLD = false;
-      if (!FP8_HOLD && trunkLate16() > 0 && pass >= lastPass + 1 - trunkLate16() && fp8Tensor()) {
+      if (pass == 0) { FP8_HOLD = false; ++TRUNK_FOLD_NO; }
+      if (!FP8_HOLD && trunkLate16() > 0 && TRUNK_FOLD_NO >= trunkLate16From() && pass >= lastPass + 1 - trunkLate16() && fp8Tensor()) {
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
         FP8_HOLD = true;
         recycledEagerly = false;

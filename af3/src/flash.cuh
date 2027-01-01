@@ -4761,14 +4761,14 @@ inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* 
 inline bool fp8Attn() {
   static const bool on = [] {
 #if LF_FP8_ATTN
-    if (!fp8Tensor()) return false;
+    if (!fp8TensorProc()) return false;
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, flash8<4, 64, 1, 3>));
     return a.ptxVersion >= 89;
 #else
     return false;
 #endif
   }();
-  return on;
+  return on && !FP8_HOLD;     // (a static keeps the process's answer: the hold is asked each time)
 }
 // the wide pair's attention on 8-bit keys and values too (OpenDDE's 384 channels, Protenix-2's 256), where the B200's tensor cores
 // take it (flash_tc5.cuh), under --approx, from WIDE_E8_MIN rows (OpenDDE's structural stage has more rows than tokens): B200, OpenDDE +2.3% of a fold at 400 tokens, -0.7% at 600, -3.3%
@@ -6051,12 +6051,12 @@ inline bool flashGrid2ROut8For(int n, size_t rows) {
 }
 inline bool flashGridHalfOut8Ready() {
   static const bool ok = [] {
-    if (!fp8Tensor()) return false;
+    if (!fp8TensorProc()) return false;
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, flashGridHalf<48, 4, false, 48, false, 4, false, true>));
     return a.ptxVersion >= 89;
   }();
-  return ok;
+  return ok && !FP8_HOLD;
 }
 // sm_120 with fewer than 114 SMs: the denoiser's token attention in blocks of eight warps (128 queries) where they take fewer waves
 // than four-warp ones. An SM's 100 KB seats two blocks of either, so eight warps a block are 16 an SM where there were 8, and K and V
