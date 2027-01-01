@@ -4526,7 +4526,9 @@ inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
 inline LF_TLS bool DIFF_MIXED_DOWN_I8 = false;
 #endif
-inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
+inline bool diffStepLow() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
+// (under LF_DIFF_E8_HIGH_OB0_SM89's schedule a step below the level is the model's default step, not the 16-bit denoiser)
+inline bool diffStep16() { return diffStepLow() && !diffE8High(); }
 
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
@@ -4540,8 +4542,16 @@ inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
 #ifndef LF_DIFF_E8_OB0_SM89
 #define LF_DIFF_E8_OB0_SM89 0
 #endif
+#if LF_DIFF_E8_HIGH_OB0_SM89
+// (common.cuh. The schedule is between the default step and this one, so it needs the default job: neither e4m3 at every step nor the
+// rotated query/key/value, the int8 sums under --approx, and the level left to the models)
+static_assert(!(LF_DIFF_E8_OB0_SM89) && !(LF_QKV_HAD256_SM89) && (LF_DIFF_I8_ADA_APPROX_OB0) && (LF_DIFF_E8),
+              "LF_DIFF_E8_HIGH_OB0_SM89 needs LF_DIFF_E8_OB0_SM89=0, LF_QKV_HAD256_SM89=0, LF_DIFF_I8_ADA_APPROX_OB0=1 and LF_DIFF_E8=1");
+static_assert(LF_DIFF_LOW16_LEVEL < 0, "LF_DIFF_E8_HIGH_OB0_SM89 needs LF_DIFF_LOW16_LEVEL left below 0 (each model its own level)");
+static_assert(LF_DIFF_E8_HIGH_LEVEL > 0, "LF_DIFF_E8_HIGH_LEVEL must be above 0");
+#endif
 inline bool diffE8LtEligible() {
-  return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
+  return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89 && !diffE8HighNow());
 }
 inline bool diffE8Lt() {
   bool lt = !diffStep16() && diffE8LtEligible();
@@ -10156,7 +10166,11 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
 #endif
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
-  const bool wasLow = diffStep16();
+  const bool wasLow = diffStepLow();
+#if LF_DIFF_E8_HIGH_OB0_SM89
+  const bool savedHigh = DIFF_E8_HIGH_NOW;
+  bool mixed = false;
+#endif
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
   const bool savedDown = DIFF_MIXED_DOWN_I8;
 #endif
@@ -10170,11 +10184,19 @@ struct ScopedDenoiser16 {
 #if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
     DIFF_BLK16_MIXED_SM89 = mode == DiffLow16::Mixed;
 #endif
+#if LF_DIFF_E8_HIGH_OB0_SM89
+    // (a mixed fold is prepared - prepareDiffusion - as one of its steps at or above the level, and starts as one until selectStep says otherwise)
+    mixed = DIFF_E8_HIGH && mode == DiffLow16::Mixed;
+    DIFF_E8_HIGH_NOW = mixed && !wasLow;
+#endif
     if (mode == DiffLow16::Full) use(true);
   }
   void use(bool low) {
-    DENOISER16 = saved || low;
+    DENOISER16 = saved || (low && !diffE8High());
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
+#if LF_DIFF_E8_HIGH_OB0_SM89
+    DIFF_E8_HIGH_NOW = mixed && !(wasLow || low);
+#endif
   }
   ~ScopedDenoiser16() {
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
@@ -10185,6 +10207,9 @@ struct ScopedDenoiser16 {
 #endif
     if (DENOISER16 != saved) DENOISER16 = saved;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
+#if LF_DIFF_E8_HIGH_OB0_SM89
+    DIFF_E8_HIGH_NOW = savedHigh;
+#endif
   }
 };
 

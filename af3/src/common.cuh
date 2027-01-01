@@ -3023,6 +3023,37 @@ inline bool DIFF_I8_HYB_QK = false;
 inline bool DIFF_I8_ADA_MODEL = false, DIFF_E8_ADA_MODEL = false;
 inline bool DIFF_E8LT_ADA_OFF = false;       // (diffE8Lt() off on an RTX 40 or L40S: OpenBind-0, LF_DIFF_E8_OB0_SM89)
 inline bool DIFF_I8_ADA_APPROX = false;      // (...and under --approx too, where it is faster than the 16-bit sums: Boltz-2)
+// (opt-in, 1: OpenBind-0 on an RTX 40 or L40S with the FP8 forms on and --approx takes the e4m3 projections - query/key/value/gate, up and
+// down through cuBLASLt, and the output projection where that build has it, as LF_DIFF_E8_OB0_SM89=1 has them at every step - only at the
+// steps whose tHat is at or above LF_DIFF_E8_HIGH_LEVEL, in angstroms, and the forms of the default step - f16 query/key/value/gate, int8
+// out/up/down sums - below it. It rides the mixed schedule of LF_DIFF_LOW16_LEVEL (planDiffLow16, ScopedDenoiser16) with that level as the
+// model's own, and the job's int8 and e4m3 permissions stay the default's: a fold the schedule does not mix - every step on one side of the
+// level, a card under 16 GB, a job that holds the half accumulators (more than one card, frames) or is not eligible for the int8 sums - is
+// the default fold. A seed group repeated after an overflow keeps its plan: e4m3 above the level, as LF_DIFF_E8_OB0_SM89=1 repeats, and the
+// 16-bit sums below it, as the default job repeats.
+// Limits. These are permissions: which kernel a step gets still depends on room and shape, as in both parent builds. A mixed fold holds the
+// e4m3 weights and the int8 packs together, and on the short-of-room paths (SCRATCH_DIRECT) its first step below the level asks for the int8
+// room beside the e4m3 allocations, so it can fall to the 16-bit sums where the default fold would not. A mixed fold keeps the half
+// attention bias and restarts the conditioning window at the change, as every mixed schedule does. For this model it takes the place of
+// LF_DIFF_LOW16_SM89's 16-bit tail. Checked with the other denoiser switches at their defaults. Other models and cards: no change. 0: compiled out)
+#ifndef LF_DIFF_E8_HIGH_OB0_SM89
+#define LF_DIFF_E8_HIGH_OB0_SM89 0
+#endif
+#if LF_DIFF_E8_HIGH_OB0_SM89 != 0 && LF_DIFF_E8_HIGH_OB0_SM89 != 1
+#error "LF_DIFF_E8_HIGH_OB0_SM89 must be 0 or 1"
+#endif
+#ifndef LF_DIFF_E8_HIGH_LEVEL
+#define LF_DIFF_E8_HIGH_LEVEL 8.2f
+#endif
+#if LF_DIFF_E8_HIGH_OB0_SM89
+inline LF_TLS bool DIFF_E8_HIGH = false;      // (the job has that schedule: set with DIFF_LOW16_MODEL, diffdrv::configureForModel)
+inline LF_TLS bool DIFF_E8_HIGH_NOW = false;  // (a step at or above the level is running, or a mixed fold is being prepared: ScopedDenoiser16)
+inline bool diffE8High() { return DIFF_E8_HIGH; }
+inline bool diffE8HighNow() { return DIFF_E8_HIGH_NOW; }
+#else
+constexpr bool diffE8High() { return false; }
+constexpr bool diffE8HighNow() { return false; }
+#endif
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

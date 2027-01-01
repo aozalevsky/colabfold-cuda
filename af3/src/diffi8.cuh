@@ -1108,7 +1108,9 @@ inline bool eligibleForFold(bool lowDown = false) {
 #else
   const bool pvSafe = false;
 #endif
-  const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
+  // (diffE8HighNow(): a step at or above the level of LF_DIFF_E8_HIGH_OB0_SM89's schedule, which has the e4m3 projections instead)
+  const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() &&
+                      (!lfmath::allowApprox() || (DIFF_I8_ADA_APPROX && !diffE8HighNow()));
   const bool precisionOK = !DENOISER16 || (LF_DIFF_LOW16_KEEP_DOWN_I8 && lowDown);
   return pvSafe && DIFF_I8_MODEL && bf16Kernels() && precisionOK && (sm80Ok || sm89Ok);
 #else

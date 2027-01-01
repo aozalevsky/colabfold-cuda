@@ -1096,6 +1096,8 @@ inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
   samplerLevels(steps, opt, hats, gamma0, gammaMin, noiseScale, stepScale);
   const size_t low = std::count_if(hats.begin(), hats.end(), [](float t) { return t < diffLow16Level(); });
   if (!low) return DiffLow16::Off;
+  // (LF_DIFF_E8_HIGH_OB0_SM89: its low step is the default step, so a fold that would not be mixed is the default fold)
+  if (diffE8High() && low == hats.size()) return DiffLow16::Off;
   if (LF_DIFF_LOW16_PREP_ONLY) return DiffLow16::PrepOnly;
   if (low == hats.size()) return DiffLow16::Full;
   // Like TOKW8, use the card or --memory limit. Free memory changes between a
@@ -1103,6 +1105,10 @@ inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
   // The smaller floor keeps the mixed path available on 24 GB Ampere/Ada.
   const int minGB = fp8Denoiser() ? 32 : 16;
   if (cardBytes() < (size_t)minGB * 1000000000ull) {
+    if (diffE8High()) {
+      fprintf(stderr, "diffusion: the default step throughout below %d GB (LF_DIFF_E8_HIGH_OB0_SM89)\n", minGB);
+      return DiffLow16::Off;
+    }
     fprintf(stderr, "diffusion: using 16 bits throughout below %d GB (LF_DIFF_LOW16_LEVEL)\n", minGB);
     return DiffLow16::Full;
   }

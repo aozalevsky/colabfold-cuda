@@ -151,6 +151,11 @@ void setBg80MinRows(size_t rows) {
 
 void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly) {
   DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
+#if LF_DIFF_E8_HIGH_OB0_SM89
+  // (the level reaches the fold's plan as the model's own; setupModel's permissions above are left as the default job has them)
+  DIFF_E8_HIGH = m == "openbind0" && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
+  if (DIFF_E8_HIGH) DIFF_LOW16_MODEL = LF_DIFF_E8_HIGH_LEVEL;
+#endif
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
   diff_rht64::MODEL_ON = diff_rht64::modelAllowed(m);
 #endif
