@@ -2795,6 +2795,17 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+#if LF_TRUNK_LATE16
+      // (test: the fold's last trunkLate16() passes in the 16-bit forms. The first of them runs eagerly, as a fold's first pass does,
+      // and the passes after it take a new graph)
+      if (pass == 0) FP8_HOLD = false;
+      if (!FP8_HOLD && trunkLate16() > 0 && pass >= lastPass + 1 - trunkLate16() && fp8Tensor()) {
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        FP8_HOLD = true;
+        recycledEagerly = false;
+        printf("trunk: the 16-bit forms from pass %d of %d\n", pass, lastPass);
+      }
+#endif
 #if LF_SPARSE_GRID80_D64
       if (sparsegrid80_d64::ON) {
         if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
@@ -3048,6 +3059,9 @@ static int foldMain(int argc, char** argv) {
 #endif
       afterPass(pass); if (converged(pass)) break;
     }
+#if LF_TRUNK_LATE16
+    FP8_HOLD = false;
+#endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::STATE.passActive = false;
 #endif

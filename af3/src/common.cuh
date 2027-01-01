@@ -2812,6 +2812,16 @@ LF_PROBE_FN void fp8ProbeK() LF_PROBE_BODY     // (its attributes name the archi
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
 // in every port asks this (af2's emulated one asks proc().noFp8 and proc().f32 too)
+// (test, LF_TRUNK_LATE16: while FP8_HOLD is set the answer is no - af3.cu sets it for the last trunk passes of a fold and clears it after them)
+#ifndef LF_TRUNK_LATE16
+#define LF_TRUNK_LATE16 0
+#endif
+inline LF_TLS bool FP8_HOLD = false;
+// (how many of a fold's last trunk passes run the 16-bit forms: the environment's LF_TRUNK_LATE16 in a test build, 0 otherwise)
+inline int trunkLate16() {
+  static const int k = [] { const char* e = LF_TRUNK_LATE16 ? getenv("LF_TRUNK_LATE16") : nullptr; return e ? atoi(e) : 0; }();
+  return k;
+}
 inline bool fp8Tensor() {
   static const bool on = [] {
     // (--f32, the float32 reference arm: no FP8 form, whatever path asks - not only the 16-bit ones that call this today)
@@ -2826,7 +2836,7 @@ inline bool fp8Tensor() {
     // gain not enough), AF2 3.39 -> 2.77 s, ESMFold2's trunk 1.44 -> 1.41 s
     return ccOf() >= 89 && ccOf() != 90;
   }();
-  return on;
+  return on && !FP8_HOLD;
 }
 // A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
 // (The probe's launch bound tells the host which build it is, without a launch)
