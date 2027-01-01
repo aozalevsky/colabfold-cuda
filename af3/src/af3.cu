@@ -611,6 +611,21 @@ static int foldMain(int argc, char** argv) {
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"),
          approxModeTag().c_str());
+#if CUDART_VERSION >= 12040
+  if (samplerGraphReuseOn() && samplerHasSpares()) {
+    const bool structTok = M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens");
+    auto pickKey = [&](const char* k) {
+      std::string sb = std::string("sbatch.") + k;
+      return (structTok && M.has(sb)) ? sb : (std::string("batch.") + k);
+    };
+    const std::string kTok = pickKey("tokens"), kDense = pickKey("dense"),
+                      kSub = pickKey("shape.subsets"), kQry = pickKey("shape.queries");
+    const int sgTok = (int)M.meta(kTok);
+    const size_t sgAtoms = M.has(kDense) ? ((size_t)sgTok * (size_t)M.meta(kDense)) : 0;
+    const size_t sgQ1 = (M.has(kSub) && M.has(kQry)) ? ((size_t)M.meta(kSub) * (size_t)M.meta(kQry)) : 0;
+    releaseSamplerGraphSparesIf(sgTok, sgAtoms, sgQ1);
+  }
+#endif
 
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
@@ -728,6 +743,16 @@ static int foldMain(int argc, char** argv) {
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
+#if CUDART_VERSION >= 12040
+  if (samplerHasSpares()) {
+    const int pc = M.has("trunk.embedder.pairChannels") ? (int)M.meta("trunk.embedder.pairChannels") : 0;
+    const bool tightShortPair = SHORT_PAIR_TIMES > 0 && pc > 0 &&
+        (double)tokens * tokens * pc * 4 * SHORT_PAIR_TIMES > (double)shortPairRoomHere();
+    if (tightShortPair ||
+        (mg::WORLD == 1 && pc > 0 && !foldFits(tokens, pc, pairStays16(tokens, pc, fast, keep16), true)))
+      releaseSamplerGraphSpares();
+  }
+#endif
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
@@ -2934,6 +2959,7 @@ static int foldMain(int argc, char** argv) {
     if (profiling) prof::stop(40);
     }
     destroyDiffusionGraphs(df);
+    if (pvOverflow) releaseSamplerGraphSpares();
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an

@@ -970,6 +970,177 @@ inline void sampleFramesAhead(int steps, const std::vector<uint64_t>& seeds) {
   ahead.seeds = seeds; ahead.steps = steps;
   ahead.made = matrixjson::spawn([steps, seeds] { return sampleFrames(steps, seeds); });
 }
+#if CUDART_VERSION >= 12040
+// Sampler CUDA conditional-graph exec reuse across folds / multi-seed batches via cudaGraphExecUpdate
+// (AF3_SAMPLER_GRAPH_REUSE=1 default; =0 restores fresh instantiate + destroy every fold).
+// Single-owner per-thread cache bounded to 2 handles (1 prefix head + 1 main joined WHILE), strictly
+// keyed by device, branch, shape, merged token counts, mode/precision flags, and per-phase descriptors
+// (never by raw device addresses). Preserves prior async CUDA errors, falls back cleanly on
+// cudaErrorGraphExecUpdateFailure (and runtime-disables on unsupported cudaGraphExecUpdate), and
+// releases spares in af3.cu on device/shape mismatch or tight VRAM (shortPair / foldFits), on
+// pvOverflow retry, on !sgAllowKeep, on key mismatch, before legacy non-joined split fallback, and on
+// OOM retry inside samplerInstantiateReuse.
+inline LF_TLS bool SAMPLER_REUSE_RUNTIME_DISABLED = false;
+inline bool samplerGraphReuseOn() {
+  static const bool envOn = !(getenv("AF3_SAMPLER_GRAPH_REUSE") && !atoi(getenv("AF3_SAMPLER_GRAPH_REUSE")));
+  return envOn && !SAMPLER_REUSE_RUNTIME_DISABLED;
+}
+inline bool samplerGraphTraceOn() {
+  static const bool on = getenv("AF3_SAMPLER_GRAPH_TRACE") && atoi(getenv("AF3_SAMPLER_GRAPH_TRACE")) != 0;
+  return on;
+}
+struct SamplerPhaseKey {
+  int stopAt = 0, bodySteps = 0, toma = 0, tomaPhase0 = 0;
+  bool stagger = false, atoma = false, late = false, fine = false, win = false, fine8A = false;
+  bool operator==(const SamplerPhaseKey& o) const {
+    return stopAt == o.stopAt && bodySteps == o.bodySteps && toma == o.toma && tomaPhase0 == o.tomaPhase0 &&
+           stagger == o.stagger && atoma == o.atoma && late == o.late && fine == o.fine &&
+           win == o.win && fine8A == o.fine8A;
+  }
+};
+struct SamplerGraphKey {
+  int dev = -1, branch = 0, n = 0, ns = 0, steps = 0, unroll = 0, preWin = 0;
+  int approx = 0, tcKept = 0, forceOvf = 0;
+  size_t atoms = 0, q1 = 0, atomaQ1 = 0;
+  int tomaNm[2] = { 0, 0 }, toma2Nm[2] = { 0, 0 };
+  uint64_t flags = 0;
+  std::vector<SamplerPhaseKey> phases;
+  bool sameBase(const SamplerGraphKey& o) const {
+    return dev == o.dev && n == o.n && ns == o.ns && steps == o.steps && unroll == o.unroll &&
+           preWin == o.preWin && approx == o.approx && tcKept == o.tcKept && forceOvf == o.forceOvf &&
+           atoms == o.atoms && q1 == o.q1 && atomaQ1 == o.atomaQ1 &&
+           tomaNm[0] == o.tomaNm[0] && tomaNm[1] == o.tomaNm[1] &&
+           toma2Nm[0] == o.toma2Nm[0] && toma2Nm[1] == o.toma2Nm[1] &&
+           flags == o.flags;
+  }
+  bool operator==(const SamplerGraphKey& o) const {
+    return branch == o.branch && sameBase(o) && phases == o.phases;
+  }
+};
+struct SamplerGraphSpare {
+  cudaGraphExec_t exec = nullptr;
+  SamplerGraphKey key{};
+};
+inline LF_TLS SamplerGraphSpare SAMPLER_SPARE_HEAD;
+inline LF_TLS SamplerGraphSpare SAMPLER_SPARE_MAIN;
+inline bool samplerHasSpares() {
+  return SAMPLER_SPARE_HEAD.exec || SAMPLER_SPARE_MAIN.exec;
+}
+inline void releaseSamplerGraphSpare(SamplerGraphSpare& sp) {
+  if (sp.exec) { CK(cudaGraphExecDestroy(sp.exec)); sp.exec = nullptr; }
+  sp.key = SamplerGraphKey{};
+}
+inline void releaseSamplerGraphSpares() {
+  releaseSamplerGraphSpare(SAMPLER_SPARE_HEAD);
+  releaseSamplerGraphSpare(SAMPLER_SPARE_MAIN);
+}
+inline void releaseSamplerGraphSparesIf(int tokens = -1, size_t atoms = 0, size_t q1 = 0) {
+  if (!samplerHasSpares()) return;
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  auto check = [&](SamplerGraphSpare& sp) {
+    if (!sp.exec) return;
+    if (tokens < 0 || sp.key.dev != dev || sp.key.n != tokens ||
+        (atoms > 0 && sp.key.atoms != atoms) || (q1 > 0 && sp.key.q1 != q1))
+      releaseSamplerGraphSpare(sp);
+  };
+  check(SAMPLER_SPARE_HEAD);
+  check(SAMPLER_SPARE_MAIN);
+}
+// hitOut: 0 = fresh (no matching spare), 1 = upd (cudaGraphExecUpdate hit), 2 = fb (update failure -> fresh fallback)
+inline cudaError_t samplerInstantiateReuse(cudaGraphExec_t* outExec, cudaGraph_t g,
+                                           SamplerGraphSpare& spare, const SamplerGraphKey& key,
+                                           std::vector<cudaGraphExec_t>& staleExecs,
+                                           int* hitOut = nullptr, int* fbResultOut = nullptr) {
+  if (hitOut) *hitOut = 0;
+  if (fbResultOut) *fbResultOut = 0;
+  // Never enter fallback / OOM-recovery error-clearing logic if a prior async CUDA error is already pending.
+  const cudaError_t prior = cudaPeekAtLastError();
+  if (prior != cudaSuccess) return prior;
+  if (samplerGraphReuseOn() && spare.exec) {
+    if (spare.key == key) {
+      cudaGraphExec_t s = spare.exec;
+      spare.exec = nullptr;
+      spare.key = SamplerGraphKey{};
+      cudaGraphExecUpdateResultInfo info{};
+      const cudaError_t ue = cudaGraphExecUpdate(s, g, &info);
+      if (ue == cudaSuccess) {
+        *outExec = s;
+        if (hitOut) *hitOut = 1;
+        return cudaSuccess;
+      }
+      if (ue == cudaErrorGraphExecUpdateFailure) {
+        const cudaError_t last = cudaGetLastError();
+        if (last != cudaSuccess && last != cudaErrorGraphExecUpdateFailure) {
+          (void)cudaGraphExecDestroy(s);
+          return last;
+        }
+        if (hitOut) *hitOut = 2;
+        if (fbResultOut) *fbResultOut = (int)info.result;
+        // Defer destroying the rejected exec until after diffusion download so we never stall an in-flight headExec.
+        staleExecs.push_back(s);
+      } else if (ue == cudaErrorNotSupported || ue == cudaErrorInvalidValue) {
+        // Runtime/driver does not support conditional-graph update: fall back safely and disable reuse for this process.
+        const cudaError_t last = cudaGetLastError();
+        if (last != cudaSuccess && last != ue) {
+          (void)cudaGraphExecDestroy(s);
+          return last;
+        }
+        staleExecs.push_back(s);
+        if (SAMPLER_SPARE_HEAD.exec) { staleExecs.push_back(SAMPLER_SPARE_HEAD.exec); SAMPLER_SPARE_HEAD.exec = nullptr; SAMPLER_SPARE_HEAD.key = SamplerGraphKey{}; }
+        if (SAMPLER_SPARE_MAIN.exec) { staleExecs.push_back(SAMPLER_SPARE_MAIN.exec); SAMPLER_SPARE_MAIN.exec = nullptr; SAMPLER_SPARE_MAIN.key = SamplerGraphKey{}; }
+        if (!SAMPLER_REUSE_RUNTIME_DISABLED) {
+          SAMPLER_REUSE_RUNTIME_DISABLED = true;
+          fprintf(stderr,
+                  "note: sampler CUDA graph exec update unavailable on this runtime (%s); disabling reuse "
+                  "(set AF3_SAMPLER_GRAPH_REUSE=0 to silence)\n",
+                  cudaGetErrorString(ue));
+        }
+        if (hitOut) *hitOut = 2;
+        if (fbResultOut) *fbResultOut = (int)ue;
+      } else {
+        // Propagate unexpected / prior async CUDA errors instead of masking them.
+        (void)cudaGraphExecDestroy(s);
+        return ue;
+      }
+    } else {
+      staleExecs.push_back(spare.exec);
+      spare.exec = nullptr;
+      spare.key = SamplerGraphKey{};
+    }
+  }
+  cudaError_t err = cudaGraphInstantiate(outExec, g, 0);
+  if (err == cudaErrorMemoryAllocation && (!staleExecs.empty() || samplerHasSpares())) {
+    const cudaError_t last = cudaGetLastError();
+    if (last != cudaSuccess && last != cudaErrorMemoryAllocation) return last;
+    for (cudaGraphExec_t e : staleExecs) CK(cudaGraphExecDestroy(e));
+    staleExecs.clear();
+    releaseSamplerGraphSpares();
+    err = cudaGraphInstantiate(outExec, g, 0);
+  }
+  return err;
+}
+inline void samplerKeepSpare(SamplerGraphSpare& spare, cudaGraphExec_t& exec,
+                             const SamplerGraphKey& key, bool allowKeep) {
+  if (!exec) return;
+  if (allowKeep && samplerGraphReuseOn()) {
+    // Copy key before mutating spare so a bad_alloc cannot leave spare.exec paired with a stale key or leaked.
+    SamplerGraphKey copy = key;
+    if (spare.exec) { CK(cudaGraphExecDestroy(spare.exec)); spare.exec = nullptr; }
+    spare.key = std::move(copy);
+    spare.exec = exec;
+    exec = nullptr;
+  } else {
+    CK(cudaGraphExecDestroy(exec));
+    exec = nullptr;
+  }
+}
+#else
+inline bool samplerGraphReuseOn() { return false; }
+inline bool samplerHasSpares() { return false; }
+inline void releaseSamplerGraphSpares() {}
+inline void releaseSamplerGraphSparesIf(int = -1, size_t = 0, size_t = 0) {}
+#endif
 inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
@@ -1543,6 +1714,146 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         if (afw.ffnE8) lfmath::ATOM_FFN_E8_USED = true;
       }
       destroyDiffusionGraphs(*dfOpt);
+      const bool sgReuse = samplerGraphReuseOn();
+      const bool sgTrace = samplerGraphTraceOn();
+      auto sgNowMs = []() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      };
+      std::vector<cudaGraphExec_t> staleExecs;
+      if (sgReuse) staleExecs.reserve(2);
+      struct StaleDrop {
+        std::vector<cudaGraphExec_t>& v;
+        ~StaleDrop() { for (cudaGraphExec_t e : v) if (e) (void)cudaGraphExecDestroy(e); }
+      } staleDrop{ staleExecs };
+      auto dropStaleExecs = [&]() {
+        for (cudaGraphExec_t e : staleExecs) CK(cudaGraphExecDestroy(e));
+        staleExecs.clear();
+      };
+      bool sgAllowKeep = false;
+      SamplerGraphKey sgBase{};
+      if (sgReuse) {
+        int sgDev = -1;
+        CK(cudaGetDevice(&sgDev));
+        const bool sgShortPair = M.has("diffusion.conditioning.pairChannels") &&
+                                 shortPair((size_t)dfOpt->n * dfOpt->n, (int)M.meta("diffusion.conditioning.pairChannels"));
+        sgAllowKeep = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE &&
+                      !splitTokens() && sh::DLO < 0 && !STAGES && !sgShortPair;
+        static const int sgForceOvf = getenv("AF3_LOOP_FORCE_OVF_PHASE") ? atoi(getenv("AF3_LOOP_FORCE_OVF_PHASE")) : 0;
+        static const bool sgStepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
+        const bool tapDec = M.has("oracle.stages.stages.decoder.update");
+        const bool tapEnc = M.has("oracle.stages.stages.encoder.tokenAct");
+        const bool tapTrOut = M.has("oracle.stages.stages.transformer.out");
+        const bool tapTrAct = M.has("oracle.stages.stages.transformer.act");
+        const bool tapCondS = M.has("oracle.stages.stages.conditioning.single");
+        const bool sgFuseStep = sgStepFuse && !splitTokens() && !STAGES && noiseParams != nullptr &&
+                                !tapDec && !tapEnc && !tapTrOut &&
+                                (size_t)gatherOf("batch.queriesToTokenAtoms").count == atoms;
+        sgBase.dev = sgDev;
+        sgBase.n = dfOpt->n;
+        sgBase.ns = ns;
+        sgBase.steps = steps;
+        sgBase.unroll = unroll;
+        sgBase.preWin = dfOpt->preWin;
+        sgBase.approx = lfmath::approxLevel();
+        sgBase.tcKept = TCACHE.kept;
+        sgBase.forceOvf = sgForceOvf;
+        sgBase.atoms = atoms;
+        sgBase.q1 = (size_t)atomShape().subsets * (size_t)atomShape().queries;
+        sgBase.atomaQ1 = atomTomaReady ? dfOpt->atoma.q1C : 0;
+        sgBase.tomaNm[0] = tomaReady ? dfOpt->toma2[0].nm : 0;
+        sgBase.tomaNm[1] = tomaStagger1 ? dfOpt->toma2[1].nm : sgBase.tomaNm[0];
+        sgBase.toma2Nm[0] = toma2Ready ? dfOpt->tomaTier2[0].nm : 0;
+        sgBase.toma2Nm[1] = tomaStagger2 ? dfOpt->tomaTier2[1].nm : sgBase.toma2Nm[0];
+        sgBase.flags = ((uint64_t)(DIFF_HALF ? 1 : 0) << 0)
+                     | ((uint64_t)(fp8TriHopper() ? 1 : 0) << 1)
+                     | ((uint64_t)(lfmath::allowToma() ? 1 : 0) << 2)
+                     | ((uint64_t)(lfmath::allowSpatt() ? 1 : 0) << 3)
+                     | ((uint64_t)(dfOpt->usePre ? 1 : 0) << 4)
+                     | ((uint64_t)(dfOpt->preG ? 1 : 0) << 5)
+                     | ((uint64_t)(dfOpt->preWin > 0 ? 1 : 0) << 6)
+                     | ((uint64_t)(dfOpt->preTomaSteps > 0 ? 1 : 0) << 7)
+                     | ((uint64_t)(dfOpt->preToma2Steps > 0 ? 1 : 0) << 8)
+                     | ((uint64_t)(dfOpt->preCond8 ? 1 : 0) << 9)
+                     | ((uint64_t)(dfOpt->preWn8 != nullptr ? 1 : 0) << 10)
+                     | ((uint64_t)(dfOpt->preNorm16Safe ? 1 : 0) << 11)
+                     | ((uint64_t)(dfOpt->preRaw16Safe ? 1 : 0) << 12)
+                     | ((uint64_t)(tomaReady ? 1 : 0) << 13)
+                     | ((uint64_t)(toma2Ready ? 1 : 0) << 14)
+                     | ((uint64_t)(atomTomaReady ? 1 : 0) << 15)
+                     | ((uint64_t)(qkWinOn ? 1 : 0) << 16)
+                     | ((uint64_t)(lateEligible ? 1 : 0) << 17)
+                     | ((uint64_t)(dTomaTrace != nullptr ? 1 : 0) << 18)
+                     | ((uint64_t)(M.flag("diffusion.transformer.noResidual") ? 1 : 0) << 19)
+                     | ((uint64_t)(ADA_RAW ? 1 : 0) << 20)
+                     | ((uint64_t)(TCACHE.pn16 != nullptr ? 1 : 0) << 21)
+                     | ((uint64_t)(TCACHE.oneBlock ? 1 : 0) << 22)
+                     | ((uint64_t)(lfmath::ATOM_E8_USED ? 1 : 0) << 23)
+                     | ((uint64_t)(lfmath::ATOM_FFN_E8_USED ? 1 : 0) << 24)
+                     | ((uint64_t)(noiseParams != nullptr ? 1 : 0) << 25)
+                     | ((uint64_t)(MASK_ALL_ONES ? 1 : 0) << 26)
+                     | ((uint64_t)(DIFF_EXTRA_BIAS != nullptr ? 1 : 0) << 27)
+                     | ((uint64_t)(sgFuseStep ? 1 : 0) << 28)
+                     | ((uint64_t)(tapDec ? 1 : 0) << 29)
+                     | ((uint64_t)(tapEnc ? 1 : 0) << 30)
+                     | ((uint64_t)(tapTrOut ? 1 : 0) << 31)
+                     | ((uint64_t)(tapTrAct ? 1 : 0) << 32)
+                     | ((uint64_t)(tapCondS ? 1 : 0) << 33);
+        auto parkSpare = [&](SamplerGraphSpare& sp) {
+          if (sp.exec) {
+            staleExecs.push_back(sp.exec);
+            sp.exec = nullptr;
+            sp.key = SamplerGraphKey{};
+          }
+        };
+        if (sgShortPair) {
+          releaseSamplerGraphSpares();
+        } else if (!sgAllowKeep) {
+          parkSpare(SAMPLER_SPARE_HEAD);
+          parkSpare(SAMPLER_SPARE_MAIN);
+        } else {
+          // Move mismatched spares to staleExecs (destroyed after diffusion download, or immediately on OOM)
+          // so cudaGraphExecDestroy never stalls step 1 or an in-flight headExec.
+          if (SAMPLER_SPARE_HEAD.exec && !SAMPLER_SPARE_HEAD.key.sameBase(sgBase)) parkSpare(SAMPLER_SPARE_HEAD);
+          if (SAMPLER_SPARE_MAIN.exec && !SAMPLER_SPARE_MAIN.key.sameBase(sgBase)) parkSpare(SAMPLER_SPARE_MAIN);
+        }
+      }
+      auto finishSamplerLoop = [&](int branchId, size_t nPh,
+                                   cudaGraphExec_t& headExec, const SamplerGraphKey& headKey, int headHit, int headFb, int headStop, double headCapMs, double headInstMs,
+                                   cudaGraphExec_t& mainExec, const SamplerGraphKey& mainKey, int mainHit, int mainFb, int mainStop, double mainCapMs, double mainInstMs,
+                                   bool doTomaTrace) -> std::vector<float> {
+        const double tDl0 = sgTrace ? sgNowMs() : 0.0;
+        std::vector<float> positions = download(dX, all3);
+        const double tDl1 = sgTrace ? sgNowMs() : 0.0;
+        if (doTomaTrace) dumpTomaTrace(1, unroll);
+        // Destroy any deferred stale execs (and any non-kept headExec) here after download(), with the stream idle.
+        dropStaleExecs();
+        const bool keepNow = sgAllowKeep && samplerGraphReuseOn();
+        if (keepNow) {
+          if (headExec) samplerKeepSpare(SAMPLER_SPARE_HEAD, headExec, headKey, true);
+          else releaseSamplerGraphSpare(SAMPLER_SPARE_HEAD);
+          samplerKeepSpare(SAMPLER_SPARE_MAIN, mainExec, mainKey, true);
+          dfOpt->graph = nullptr; dfOpt->graphInput = nullptr;
+        } else {
+          if (headExec) { CK(cudaGraphExecDestroy(headExec)); headExec = nullptr; }
+          releaseSamplerGraphSpares();
+          dfOpt->graph = mainExec; dfOpt->graphInput = nullptr;
+        }
+        const double tDest1 = sgTrace ? sgNowMs() : 0.0;
+        if (sgTrace) {
+          auto fmtSt = [](int hit, int fb) -> std::string {
+            if (hit < 0) return "none";
+            if (hit == 1) return "upd";
+            if (hit == 2) return "fb" + std::to_string(fb);
+            return "fresh";
+          };
+          fprintf(stderr, "[SAMPLER_GRAPH] n=%d steps=%d unroll=%d branch=%d ph=%zu reuse=%d keep=%d head=%s(%.2fms,cap=%.2fms,stop=%d) main=%s(%.2fms,cap=%.2fms,stop=%d) dl=%.2fms dest=%.2fms\n",
+                  dfOpt->n, steps, unroll, branchId, nPh, (int)samplerGraphReuseOn(), (int)keepNow,
+                  fmtSt(headHit, headFb).c_str(), headInstMs, headCapMs, headStop,
+                  fmtSt(mainHit, mainFb).c_str(), mainInstMs, mainCapMs, mainStop,
+                  tDl1 - tDl0, tDest1 - tDl1);
+        }
+        return positions;
+      };
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) {
       // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
@@ -1649,7 +1960,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       };
-      auto buildLoop = [&](int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) -> cudaGraphExec_t {
+      auto buildLoop = [&](int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0,
+                           SamplerGraphSpare* spare = nullptr, const SamplerGraphKey* key = nullptr,
+                           int* hitOut = nullptr, int* fbOut = nullptr, double* capMsOut = nullptr, double* instMsOut = nullptr) -> cudaGraphExec_t {
+        const double t0 = sgTrace ? sgNowMs() : 0.0;
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH{};
@@ -1666,14 +1980,22 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
 #endif
         captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0);
+        const double t1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        if (samplerGraphReuseOn() && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
+        else { if (hitOut) *hitOut = 0; if (fbOut) *fbOut = 0; CK(cudaGraphInstantiate(&exec, outer, 0)); }
         CK(cudaGraphDestroy(outer));
+        const double t2 = sgTrace ? sgNowMs() : 0.0;
+        if (capMsOut) *capMsOut = t1 - t0;
+        if (instMsOut) *instMsOut = t2 - t1;
         return exec;
       };
       // (ChatGPT #405 follow-up: join both long WHILE nodes in one outer graph with a dependency edge so there is
       //  only one instantiate, one launch, zero mid-run stall between step p0End and step p0End+1, and one exec to destroy)
-      auto buildJoinedLoop = [&](int p0StopAt, int p0BodySteps, int p1StopAt, int p1BodySteps) -> cudaGraphExec_t {
+      auto buildJoinedLoop = [&](int p0StopAt, int p0BodySteps, int p1StopAt, int p1BodySteps,
+                                 SamplerGraphSpare* spare = nullptr, const SamplerGraphKey* key = nullptr,
+                                 int* hitOut = nullptr, int* fbOut = nullptr, double* capMsOut = nullptr, double* instMsOut = nullptr) -> cudaGraphExec_t {
+        const double t0 = sgTrace ? sgNowMs() : 0.0;
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH0{}, condH1{};
@@ -1701,9 +2023,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         lfmath::DIFF_LATE_1A = true;
         captureBody(np1.conditional.phGraph_out[0], condH1, p1StopAt, p1BodySteps);
         lfmath::DIFF_LATE_1A = false;
+        const double t1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        if (samplerGraphReuseOn() && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
+        else { if (hitOut) *hitOut = 0; if (fbOut) *fbOut = 0; CK(cudaGraphInstantiate(&exec, outer, 0)); }
         CK(cudaGraphDestroy(outer));
+        const double t2 = sgTrace ? sgNowMs() : 0.0;
+        if (capMsOut) *capMsOut = t1 - t0;
+        if (instMsOut) *instMsOut = t2 - t1;
         return exec;
       };
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
@@ -1763,6 +2090,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         cuts.push_back(steps + 1);
 
         cudaGraphExec_t headExec = nullptr;
+        SamplerGraphKey headKey{};
+        int headHit = -1, headFb = 0, headStop = 0;
+        double headCapMs = 0.0, headInstMs = 0.0;
         int st = 2;
         for (size_t ci = 0; ci < cuts.size(); ++ci) {
           const int en = cuts[ci] - 1;
@@ -1795,8 +2125,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
               int headN = finishFirst ? (spanLen & ~1) : (((spanLen % unroll) & ~1) + 2 * unroll);
               if (headN > spanLen) headN = spanLen & ~1;
               if (headN >= 2) {
+                const int tp0 = tomaPhaseForStep(st, true);
                 lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
-                headExec = buildLoop(st - 1 + headN, 2, phToma, phAtoma, tomaPhaseForStep(st, true));
+                headStop = st - 1 + headN;
+                if (sgReuse) {
+                  headKey = sgBase; headKey.branch = 10;
+                  headKey.phases = { { headStop, 2, phToma, tp0, true, phAtoma, phLate, phFine, phWin, phFine8A } };
+                }
+                headExec = buildLoop(headStop, 2, phToma, phAtoma, tp0, &SAMPLER_SPARE_HEAD, &headKey, &headHit, &headFb, &headCapMs, &headInstMs);
                 CK(cudaGraphLaunch(headExec, STREAM));
                 if (st + headN <= en) pushSpan(st + headN, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
               } else {
@@ -1805,7 +2141,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             } else {
               const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
               lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
-              headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma, 0);
+              headStop = st - 1 + headN;
+              if (sgReuse) {
+                headKey = sgBase; headKey.branch = 10;
+                headKey.phases = { { headStop, 1, phToma, 0, false, phAtoma, phLate, phFine, phWin, phFine8A } };
+              }
+              headExec = buildLoop(headStop, 1, phToma, phAtoma, 0, &SAMPLER_SPARE_HEAD, &headKey, &headHit, &headFb, &headCapMs, &headInstMs);
               CK(cudaGraphLaunch(headExec, STREAM));
               if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, phFine8A, 0 });
             }
@@ -1824,6 +2165,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           }
           fprintf(stderr, "\n");
         }
+        const double tM0 = sgTrace ? sgNowMs() : 0.0;
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         std::vector<cudaGraphConditionalHandle> hs(ph.size());
@@ -1844,9 +2186,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
           bodies[i] = np.conditional.phGraph_out[0]; prev = node;
         }
+        SamplerGraphKey mainKey{};
+        if (sgReuse) { mainKey = sgBase; mainKey.branch = 1; mainKey.phases.reserve(ph.size()); }
         int prevTomaTier = headExec ? isToma(2) : isToma(1);
         bool prevWin = isQkWin(2);
         for (size_t i = 0; i < ph.size(); ++i) {
+          if (sgReuse) mainKey.phases.push_back({ ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].tomaPhase0, ph[i].toma > 0 && isTierStagger(ph[i].toma), ph[i].atoma, ph[i].late, ph[i].fine, ph[i].win, ph[i].fine8A });
           lfmath::DIFF_LATE_1A = ph[i].late;
           lfmath::DTRIM_LATE = ph[i].fine;
           lfmath::DIFF_QKVG8_WIN = ph[i].win;
@@ -1868,15 +2213,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           prevTomaTier = ph[i].toma;
         }
         lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
+        const double tM1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        int mainHit = 0, mainFb = 0;
+        if (samplerGraphReuseOn()) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
+        else CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
-        dfOpt->graph = exec; dfOpt->graphInput = nullptr;
+        const double tM2 = sgTrace ? sgNowMs() : 0.0;
         CK(cudaGraphLaunch(exec, STREAM));
-        std::vector<float> positions = download(dX, all3);
-        dumpTomaTrace(1, unroll);
-        if (headExec) CK(cudaGraphExecDestroy(headExec));
-        return positions;
+        const int mainStop = ph.empty() ? 0 : ph.back().stopAt;
+        return finishSamplerLoop(1, ph.size(), headExec, headKey, headHit, headFb, headStop, headCapMs, headInstMs,
+                                 exec, mainKey, mainHit, mainFb, mainStop, tM1 - tM0, tM2 - tM1, true);
       }
       // (#1131: one more phase boundary, at trimCut. Every phase is a WHILE node of one joined graph and a whole number of bodies;
       // the one-step head loop absorbs the first phase's remainder and hides the captures, as below)
@@ -1885,12 +2232,21 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const int c1 = c2 - (c2 - trimCut) / unroll * unroll;                      // (at or just after trimCut, whole bodies to c2)
         const int headN = (c1 - 2) % unroll + 4 * unroll;
         if (trimCut < c2 && c1 < c2 && (steps + 1 - c2) % unroll == 0 && c1 - 2 >= headN + unroll) {
-          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
-          cudaGraphExec_t headExec = buildLoop(1 + headN, 1);
+          const bool baseLate = lateEligible && cutStep <= 2;
+          lfmath::DIFF_LATE_1A = baseLate; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
+          const int headStop = 1 + headN;
+          SamplerGraphKey headKey{};
+          if (sgReuse) {
+            headKey = sgBase; headKey.branch = 20;
+            headKey.phases = { { headStop, 1, 0, 0, false, false, baseLate, false, false, false } };
+          }
+          int headHit = 0, headFb = 0; double headCapMs = 0.0, headInstMs = 0.0;
+          cudaGraphExec_t headExec = buildLoop(headStop, 1, 0, false, 0, &SAMPLER_SPARE_HEAD, &headKey, &headHit, &headFb, &headCapMs, &headInstMs);
           CK(cudaGraphLaunch(headExec, STREAM));
           struct Ph { int stopAt; bool late, fine; };
           std::vector<Ph> ph = { { c1 - 1, false, false }, { c2 - 1, false, true } };
           if (c2 <= steps) ph.push_back({ steps, true, true });
+          const double tM0 = sgTrace ? sgNowMs() : 0.0;
           cudaGraph_t outer = nullptr;
           CK(cudaGraphCreate(&outer, 0));
           std::vector<cudaGraphConditionalHandle> hs(ph.size());
@@ -1911,35 +2267,57 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
             bodies[i] = np.conditional.phGraph_out[0]; prev = node;
           }
+          SamplerGraphKey mainKey{};
+          if (sgReuse) { mainKey = sgBase; mainKey.branch = 2; mainKey.phases.reserve(ph.size()); }
           for (size_t i = 0; i < ph.size(); ++i) {
-            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine; lfmath::DIFF_FINE_8A = ph[i].fine;
+            const bool pLate = ph[i].late || baseLate;
+            if (sgReuse) mainKey.phases.push_back({ ph[i].stopAt, unroll, 0, 0, false, false, pLate, ph[i].fine, false, ph[i].fine });
+            lfmath::DIFF_LATE_1A = pLate; lfmath::DTRIM_LATE = ph[i].fine; lfmath::DIFF_FINE_8A = ph[i].fine;
             captureBody(bodies[i], hs[i], ph[i].stopAt, unroll);
           }
           lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
+          const double tM1 = sgTrace ? sgNowMs() : 0.0;
           cudaGraphExec_t exec = nullptr;
-          CK(cudaGraphInstantiate(&exec, outer, 0));
+          int mainHit = 0, mainFb = 0;
+          if (samplerGraphReuseOn()) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
+          else CK(cudaGraphInstantiate(&exec, outer, 0));
           CK(cudaGraphDestroy(outer));
-          dfOpt->graph = exec; dfOpt->graphInput = nullptr;
+          const double tM2 = sgTrace ? sgNowMs() : 0.0;
           CK(cudaGraphLaunch(exec, STREAM));
-          std::vector<float> positions = download(dX, all3);
-          CK(cudaGraphExecDestroy(headExec));
-          return positions;
+          return finishSamplerLoop(2, ph.size(), headExec, headKey, headHit, headFb, headStop, headCapMs, headInstMs,
+                                   exec, mainKey, mainHit, mainFb, ph.back().stopAt, tM1 - tM0, tM2 - tM1, false);
         }
         lfmath::DTRIM_LATE = trimCut <= steps;                                     // (no room for the phases: the finer rounding throughout)
         lfmath::DIFF_FINE_8A = fine8ACut <= steps;
       }
       if (!wantSplit) {
-        lfmath::DIFF_LATE_1A = (lateEligible && cutStep <= 2);
+        const bool pLate = (lateEligible && cutStep <= 2);
+        const bool pFine = lfmath::DTRIM_LATE;
+        const bool pFine8A = lfmath::DIFF_FINE_8A;
+        lfmath::DIFF_LATE_1A = pLate;
         cudaGraphExec_t headExec = nullptr;
-        if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
-        dfOpt->graph = buildLoop(steps, unroll);
-        dfOpt->graphInput = nullptr;
-        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+        SamplerGraphKey headKey{};
+        int headHit = -1, headFb = 0, headStop = 0; double headCapMs = 0.0, headInstMs = 0.0;
+        if (headSteps) {
+          headStop = 1 + headSteps;
+          if (sgReuse) {
+            headKey = sgBase; headKey.branch = 30;
+            headKey.phases = { { headStop, 1, 0, 0, false, false, pLate, pFine, false, pFine8A } };
+          }
+          headExec = buildLoop(headStop, 1, 0, false, 0, &SAMPLER_SPARE_HEAD, &headKey, &headHit, &headFb, &headCapMs, &headInstMs);
+          CK(cudaGraphLaunch(headExec, STREAM));
+        }
+        SamplerGraphKey mainKey{};
+        if (sgReuse) {
+          mainKey = sgBase; mainKey.branch = 3;
+          mainKey.phases = { { steps, unroll, 0, 0, false, false, pLate, pFine, false, pFine8A } };
+        }
+        int mainHit = 0, mainFb = 0; double mainCapMs = 0.0, mainInstMs = 0.0;
+        cudaGraphExec_t mainExec = buildLoop(steps, unroll, 0, false, 0, &SAMPLER_SPARE_MAIN, &mainKey, &mainHit, &mainFb, &mainCapMs, &mainInstMs);
+        CK(cudaGraphLaunch(mainExec, STREAM));
         lfmath::DIFF_LATE_1A = false;
-        std::vector<float> positions = download(dX, all3);
-        // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-        if (headExec) CK(cudaGraphExecDestroy(headExec));
-        return positions;
+        return finishSamplerLoop(3, 1, headExec, headKey, headHit, headFb, headStop, headCapMs, headInstMs,
+                                 mainExec, mainKey, mainHit, mainFb, steps, mainCapMs, mainInstMs, false);
       }
       // Two-phase captured loop: Phase 0 (steps 2..cutStep-1, sigma >= lateSigma) then Phase 1 (steps cutStep..steps, sigma < lateSigma).
       // Every body is whole-body aligned (never stops mid-body, never launches a 0-step WHILE).
@@ -1951,23 +2329,42 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       static const bool join2On = !(getenv("AF3_LOOP_JOIN2") && !atoi(getenv("AF3_LOOP_JOIN2")));
       static const int join2HeadExtra = getenv("AF3_LOOP_JOIN2_HEAD") ? std::clamp(atoi(getenv("AF3_LOOP_JOIN2_HEAD")), 0, 4) : 0;
       if (join2On && p1Rem == 0 && p1Main > 0) {
+        const bool pFine = lfmath::DTRIM_LATE;
+        const bool pFine8A = lfmath::DIFF_FINE_8A;
         cudaGraphExec_t p0HeadExec = nullptr;
+        SamplerGraphKey headKey{};
+        int headHit = -1, headFb = 0, headStop = 0; double headCapMs = 0.0, headInstMs = 0.0;
         int p0BodySteps = 1;
         const int headMult = 2 + join2HeadExtra;
         if (unroll > 1 && p0N >= (headMult + 1) * unroll) {
           const int p0Head = p0N % unroll + headMult * unroll;
           lfmath::DIFF_LATE_1A = false;
-          p0HeadExec = buildLoop(1 + p0Head, 1);
+          headStop = 1 + p0Head;
+          if (sgReuse) {
+            headKey = sgBase; headKey.branch = 40;
+            headKey.phases = { { headStop, 1, 0, 0, false, false, false, pFine, false, pFine8A } };
+          }
+          p0HeadExec = buildLoop(headStop, 1, 0, false, 0, &SAMPLER_SPARE_HEAD, &headKey, &headHit, &headFb, &headCapMs, &headInstMs);
           CK(cudaGraphLaunch(p0HeadExec, STREAM));
           p0BodySteps = unroll;
         }
-        dfOpt->graph = buildJoinedLoop(p0End, p0BodySteps, steps, unroll);
-        dfOpt->graphInput = nullptr;
-        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-        std::vector<float> positions = download(dX, all3);
-        if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
-        return positions;
+        SamplerGraphKey mainKey{};
+        if (sgReuse) {
+          mainKey = sgBase; mainKey.branch = 4;
+          mainKey.phases = {
+            { p0End, p0BodySteps, 0, 0, false, false, false, pFine, false, pFine8A },
+            { steps, unroll, 0, 0, false, false, true, pFine, false, pFine8A }
+          };
+        }
+        int mainHit = 0, mainFb = 0; double mainCapMs = 0.0, mainInstMs = 0.0;
+        cudaGraphExec_t mainExec = buildJoinedLoop(p0End, p0BodySteps, steps, unroll, &SAMPLER_SPARE_MAIN, &mainKey, &mainHit, &mainFb, &mainCapMs, &mainInstMs);
+        CK(cudaGraphLaunch(mainExec, STREAM));
+        return finishSamplerLoop(4, 2, p0HeadExec, headKey, headHit, headFb, headStop, headCapMs, headInstMs,
+                                 mainExec, mainKey, mainHit, mainFb, steps, mainCapMs, mainInstMs, false);
       }
+      // Legacy non-joined two-phase fallback: free any cached/parked execs before instantiating up to 4 fresh execs.
+      dropStaleExecs();
+      releaseSamplerGraphSpares();
       cudaGraphExec_t p0HeadExec = nullptr, p0MainExec = nullptr, p1HeadExec = nullptr, p1MainExec = nullptr;
       lfmath::DIFF_LATE_1A = false;
       if (unroll > 1 && p0N >= 3 * unroll) {
@@ -1993,6 +2390,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       dfOpt->graph = p1MainExec ? p1MainExec : p1HeadExec;
       dfOpt->graphInput = nullptr;
       std::vector<float> positions = download(dX, all3);
+      for (cudaGraphExec_t e : staleExecs) CK(cudaGraphExecDestroy(e));
+      staleExecs.clear();
       if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
       if (p0MainExec) CK(cudaGraphExecDestroy(p0MainExec));
       if (p1MainExec && p1HeadExec) CK(cudaGraphExecDestroy(p1HeadExec));
