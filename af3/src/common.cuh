@@ -2813,6 +2813,10 @@ LF_PROBE_FN void fp8ProbeK() LF_PROBE_BODY     // (its attributes name the archi
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
 // in every port asks this (af2's emulated one asks proc().noFp8 and proc().f32 too)
 // (test, LF_TRUNK_LATE16: while FP8_HOLD is set the answer is no - af3.cu sets it for the last trunk passes of a fold and clears it after them)
+// Known limits of this measuring tool (review, 2027-01-01): (1) pair_mla_host.cuh's gate asks proc().noFp8, so a held pass of a fold
+// that takes the low-rank pair attention (800 tokens and more) is not the 16-bit mode's pass - use it below that size only;
+// (2) the hold is not cleared if a pass throws (a served process's next job), and an overflow retry counts as a fold for
+// LF_TRUNK_LATE16_FROM; (3) the scratch plan is the 8-bit fold's (matters near the card's limit)
 #ifndef LF_TRUNK_LATE16
 #define LF_TRUNK_LATE16 0
 #endif
