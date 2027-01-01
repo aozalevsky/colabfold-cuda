@@ -1259,10 +1259,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     dfOpt->graphRefused = false;
   };
   if (mixed16) dropStep();
-  bool inLow = false;
+  int inRung = 0;      // (0: at or above the level; 1: below it; 2: below LF_DIFF_LOW16_LEVEL2 too)
   auto selectStep = [&](int step) {
     const bool low = step16(step);
-    if (low != inLow) {
+    const int rung = !low ? 0 : (LF_DIFF_LOW16_PROJ_ONLY && tHats[step - 1] < LF_DIFF_LOW16_LEVEL2) ? 2 : 1;
+    if (rung != inRung) {
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
       qkGraphs.select(true); dropStep();
       qkGraphs.select(false);
@@ -1272,8 +1273,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
       dfOpt->preAnc.invalidate();
 #endif
-      precision.use(low);
-      inLow = low;
+      precision.use(low, rung == 2);
+      inRung = rung;
     }
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     qkGraphs.select(!low && step >= qkFirst && step < qkAfter);

@@ -3030,6 +3030,12 @@ inline bool DIFF_I8_ADA_APPROX = false;      // (...and under --approx too, wher
 #endif
 inline bool DIFF_I8_ADA_APPROX_LOW = false;  // (set with DIFF_I8_ADA_APPROX: the int8 sums at the low-noise steps of that schedule)
 inline LF_TLS bool DIFF_I8_LOW_NOW = false;  // (such a step is running: ScopedDenoiser16)
+// (test) a third rung: a step with tHat below LF_DIFF_LOW16_LEVEL2 runs the plain 16-bit denoiser (DENOISER16, no int8 sums), as the low
+// steps of the schedule do without LF_DIFF_LOW16_PROJ_ONLY. 0: no third rung.
+#ifndef LF_DIFF_LOW16_LEVEL2
+#define LF_DIFF_LOW16_LEVEL2 0.0f
+#endif
+inline LF_TLS bool DIFF_PLAIN16_NOW = false; // (a step of the third rung is running: ScopedDenoiser16)
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

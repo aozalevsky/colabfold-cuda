@@ -4527,7 +4527,7 @@ inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
 inline LF_TLS bool DIFF_MIXED_DOWN_I8 = false;
 #endif
 inline bool diffStepProj16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
-inline bool diffStep16() { return !LF_DIFF_LOW16_PROJ_ONLY && diffStepProj16(); }
+inline bool diffStep16() { return diffStepProj16() && (!LF_DIFF_LOW16_PROJ_ONLY || DIFF_PLAIN16_NOW); }
 
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
@@ -10094,10 +10094,11 @@ struct ScopedDenoiser16 {
 #endif
     if (mode == DiffLow16::Full) use(true);
   }
-  void use(bool low) {
-    DENOISER16 = saved || (low && !LF_DIFF_LOW16_PROJ_ONLY);
+  void use(bool low, bool plain = false) {
+    DIFF_PLAIN16_NOW = low && plain;
+    DENOISER16 = saved || (low && (!LF_DIFF_LOW16_PROJ_ONLY || plain));
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
-    DIFF_I8_LOW_NOW = LF_DIFF_LOW16_PROJ_ONLY && diffLow16Level() > 0 && (wasLow || low);
+    DIFF_I8_LOW_NOW = LF_DIFF_LOW16_PROJ_ONLY && diffLow16Level() > 0 && (wasLow || low) && !plain;
   }
   ~ScopedDenoiser16() {
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
@@ -10109,6 +10110,7 @@ struct ScopedDenoiser16 {
     if (DENOISER16 != saved) DENOISER16 = saved;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
     DIFF_I8_LOW_NOW = savedI8Low;
+    DIFF_PLAIN16_NOW = false;
   }
 };
 
