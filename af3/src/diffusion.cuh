@@ -4526,7 +4526,8 @@ inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
 inline LF_TLS bool DIFF_MIXED_DOWN_I8 = false;
 #endif
-inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
+inline bool diffStepProj16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
+inline bool diffStep16() { return !LF_DIFF_LOW16_PROJ_ONLY && diffStepProj16(); }
 
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
@@ -4544,7 +4545,7 @@ inline bool diffE8LtEligible() {
   return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
 }
 inline bool diffE8Lt() {
-  bool lt = !diffStep16() && diffE8LtEligible();
+  bool lt = !diffStepProj16() && diffE8LtEligible();
 #if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   lt = lt && !nv4df12::mode();
 #endif
@@ -10076,7 +10077,8 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
 #endif
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
-  const bool wasLow = diffStep16();
+  const bool wasLow = diffStepProj16();
+  const bool savedI8Low = DIFF_I8_LOW_NOW;
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
   const bool savedDown = DIFF_MIXED_DOWN_I8;
 #endif
@@ -10093,8 +10095,9 @@ struct ScopedDenoiser16 {
     if (mode == DiffLow16::Full) use(true);
   }
   void use(bool low) {
-    DENOISER16 = saved || low;
+    DENOISER16 = saved || (low && !LF_DIFF_LOW16_PROJ_ONLY);
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
+    DIFF_I8_LOW_NOW = LF_DIFF_LOW16_PROJ_ONLY && diffLow16Level() > 0 && (wasLow || low);
   }
   ~ScopedDenoiser16() {
 #if LF_DIFF_LOW16_KEEP_DOWN_I8
@@ -10105,6 +10108,7 @@ struct ScopedDenoiser16 {
 #endif
     if (DENOISER16 != saved) DENOISER16 = saved;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
+    DIFF_I8_LOW_NOW = savedI8Low;
   }
 };
 

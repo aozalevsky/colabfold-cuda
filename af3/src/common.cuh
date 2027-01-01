@@ -3023,6 +3023,13 @@ inline bool DIFF_I8_HYB_QK = false;
 inline bool DIFF_I8_ADA_MODEL = false, DIFF_E8_ADA_MODEL = false;
 inline bool DIFF_E8LT_ADA_OFF = false;       // (diffE8Lt() off on an RTX 40 or L40S: OpenBind-0, LF_DIFF_E8_OB0_SM89)
 inline bool DIFF_I8_ADA_APPROX = false;      // (...and under --approx too, where it is faster than the 16-bit sums: Boltz-2)
+// (test) LF_DIFF_LOW16_PROJ_ONLY=1, with LF_DIFF_E8_OB0_SM89=1 and a positive LF_DIFF_LOW16_LEVEL: a step below the level runs as the
+// model does by default on this card (f16 Q/K/V/gate, int8 out/up/down); a step at or above it keeps the e4m3 projections.
+#ifndef LF_DIFF_LOW16_PROJ_ONLY
+#define LF_DIFF_LOW16_PROJ_ONLY 0
+#endif
+inline bool DIFF_I8_ADA_APPROX_LOW = false;  // (set with DIFF_I8_ADA_APPROX: the int8 sums at the low-noise steps of that schedule)
+inline LF_TLS bool DIFF_I8_LOW_NOW = false;  // (such a step is running: ScopedDenoiser16)
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
