@@ -1086,9 +1086,11 @@ inline cudaError_t samplerInstantiateReuse(cudaGraphExec_t* outExec, cudaGraph_t
           (void)cudaGraphExecDestroy(s);
           return last;
         }
-        staleExecs.push_back(s);
-        if (SAMPLER_SPARE_HEAD.exec) { staleExecs.push_back(SAMPLER_SPARE_HEAD.exec); SAMPLER_SPARE_HEAD.exec = nullptr; SAMPLER_SPARE_HEAD.key = SamplerGraphKey{}; }
-        if (SAMPLER_SPARE_MAIN.exec) { staleExecs.push_back(SAMPLER_SPARE_MAIN.exec); SAMPLER_SPARE_MAIN.exec = nullptr; SAMPLER_SPARE_MAIN.key = SamplerGraphKey{}; }
+        // Release rejected/parked handles immediately on this rare one-time disable path so main has full VRAM.
+        CK(cudaGraphExecDestroy(s));
+        for (cudaGraphExec_t e : staleExecs) CK(cudaGraphExecDestroy(e));
+        staleExecs.clear();
+        releaseSamplerGraphSpares();
         if (!SAMPLER_REUSE_RUNTIME_DISABLED) {
           SAMPLER_REUSE_RUNTIME_DISABLED = true;
           fprintf(stderr,
@@ -1982,7 +1984,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0);
         const double t1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
-        if (samplerGraphReuseOn() && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
+        if (sgReuse && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
         else { if (hitOut) *hitOut = 0; if (fbOut) *fbOut = 0; CK(cudaGraphInstantiate(&exec, outer, 0)); }
         CK(cudaGraphDestroy(outer));
         const double t2 = sgTrace ? sgNowMs() : 0.0;
@@ -2025,7 +2027,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         lfmath::DIFF_LATE_1A = false;
         const double t1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
-        if (samplerGraphReuseOn() && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
+        if (sgReuse && spare && key) CK(samplerInstantiateReuse(&exec, outer, *spare, *key, staleExecs, hitOut, fbOut));
         else { if (hitOut) *hitOut = 0; if (fbOut) *fbOut = 0; CK(cudaGraphInstantiate(&exec, outer, 0)); }
         CK(cudaGraphDestroy(outer));
         const double t2 = sgTrace ? sgNowMs() : 0.0;
@@ -2216,7 +2218,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const double tM1 = sgTrace ? sgNowMs() : 0.0;
         cudaGraphExec_t exec = nullptr;
         int mainHit = 0, mainFb = 0;
-        if (samplerGraphReuseOn()) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
+        if (sgReuse) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
         else CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
         const double tM2 = sgTrace ? sgNowMs() : 0.0;
@@ -2279,7 +2281,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           const double tM1 = sgTrace ? sgNowMs() : 0.0;
           cudaGraphExec_t exec = nullptr;
           int mainHit = 0, mainFb = 0;
-          if (samplerGraphReuseOn()) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
+          if (sgReuse) CK(samplerInstantiateReuse(&exec, outer, SAMPLER_SPARE_MAIN, mainKey, staleExecs, &mainHit, &mainFb));
           else CK(cudaGraphInstantiate(&exec, outer, 0));
           CK(cudaGraphDestroy(outer));
           const double tM2 = sgTrace ? sgNowMs() : 0.0;
