@@ -36,6 +36,98 @@ __global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float 
 #else
 ;
 #endif
+__global__ void selfJumpNoiseK(float* __restrict__ x, const float* __restrict__ anchor,
+                               const float* __restrict__ mask, size_t atoms,
+                               const uint64_t* __restrict__ seeds, uint32_t tag, float scale, size_t total)
+#if LF_OWN_DIFF
+{
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const size_t n3 = atoms * 3, k = i / n3, rem = i % n3, a = rem / 3;
+  if (__ldg(mask + a) == 0.f) { x[i] = 0.f; return; }
+  // Distinct high bit in gaussian()'s 24-bit step field: never collides with schedule steps 1..steps.
+  x[i] = anchor[i] + scale * gaussian(__ldg(seeds + k), 0x800000u | (tag & 0x7fffffu), rem);
+}
+#else
+;
+#endif
+// Adaptive EDM self-jump (opt-in via AF3_SELF_JUMP=1; inspired by CW-MVU's adaptive schedule).
+// Uses pass-1 all-atom denoiser estimates across samples: returns kJump=1 (bit-exact stock schedule)
+// whenever uncertainty is high relative to Rg, else jumps to the lowest level >= commitK * sqrt(16^2 + Rg^2).
+inline int decideSelfJump(const float* dPtr, const std::vector<float>& mask, int ns,
+                          const std::vector<double>& levels, int steps, double sigmaData,
+                          float commitK, float u50Cap, float u98Cap, float powExp, bool verbose, int maxK) {
+  if (maxK < 2) return 1;
+  const size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * (size_t)ns;
+  std::vector<float> hD = download(dPtr, all3);
+  double cx = 0, cy = 0, cz = 0;
+  size_t live = 0;
+  for (size_t a = 0; a < atoms; ++a) {
+    if (mask[a] == 0.f) continue;
+    const float x = hD[a * 3], y = hD[a * 3 + 1], z = hD[a * 3 + 2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return 1;
+    cx += x; cy += y; cz += z; ++live;
+  }
+  if (live == 0) return 1;
+  cx /= (double)live; cy /= (double)live; cz /= (double)live;
+  double r2s = 0;
+  for (size_t a = 0; a < atoms; ++a) {
+    if (mask[a] == 0.f) continue;
+    const double dx = hD[a * 3] - cx, dy = hD[a * 3 + 1] - cy, dz = hD[a * 3 + 2] - cz;
+    r2s += dx * dx + dy * dy + dz * dz;
+  }
+  const float rgT = std::max(5.f, (float)std::sqrt(r2s / (double)live));
+  for (int s = 1; s < ns; ++s)
+    rigidAlign(hD.data() + (size_t)s * n3, hD.data(), mask.data(), (int)atoms);
+  std::vector<float> taus;
+  taus.reserve(live);
+  const float invNs = 1.f / (float)ns, invVar = 1.f / (3.f * (float)(ns - 1));
+  for (size_t a = 0; a < atoms; ++a) {
+    if (mask[a] == 0.f) continue;
+    float mx = 0, my = 0, mz = 0;
+    for (int s = 0; s < ns; ++s) {
+      const float* p = hD.data() + (size_t)s * n3 + a * 3;
+      if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return 1;
+      mx += p[0]; my += p[1]; mz += p[2];
+    }
+    mx *= invNs; my *= invNs; mz *= invNs;
+    float ss = 0;
+    for (int s = 0; s < ns; ++s) {
+      const float* p = hD.data() + (size_t)s * n3 + a * 3;
+      const float dx = p[0] - mx, dy = p[1] - my, dz = p[2] - mz;
+      ss += dx * dx + dy * dy + dz * dz;
+    }
+    taus.push_back(std::sqrt(std::max(0.f, ss * invVar)));
+  }
+  auto qtile = [](std::vector<float>& v, float q) -> float {
+    size_t idx = (size_t)(q * (float)(v.size() - 1));
+    std::nth_element(v.begin(), v.begin() + idx, v.end());
+    return v[idx];
+  };
+  const float p50 = qtile(taus, 0.50f), p98 = qtile(taus, 0.98f);
+  const float u50 = p50 / rgT, u98 = p98 / rgT;
+  const float rMax = std::max(u50 / u50Cap, u98 / u98Cap);
+  const float sigmaCommit = std::sqrt((float)(sigmaData * sigmaData) + rgT * rgT);
+  const float sigmaFloor = commitK * sigmaCommit;
+  const float targetSig = (rMax >= 1.f)
+      ? (float)levels[0]
+      : std::min((float)levels[0], sigmaFloor / std::pow(std::max(1e-4f, 1.f - rMax), powExp));
+  // Pick the lowest schedule level >= targetSig so sigmaFloor is a hard lower bound.
+  int kJump = 1;
+  if (targetSig > 0.f && targetSig < (float)levels[1]) {
+    for (int k = 2; k <= maxK; ++k) {
+      if (levels[k] >= (double)targetSig) kJump = k;
+      else break;
+    }
+  }
+  if (verbose) {
+    fprintf(stderr, "[SELF_JUMP] live=%zu ns=%d Rg=%.1f sc=%.1f tau(p50/p98)=%.2f/%.2f "
+                    "u(50/98)=%.3f/%.3f | target=%.1fA -> kJump=%d/%d (sig=%.2fA, effT=%d)\n",
+            live, ns, rgT, sigmaCommit, p50, p98, u50, u98,
+            targetSig, kJump, steps, (float)levels[kJump], steps - kJump + 1);
+  }
+  return kJump;
+}
 // one block of 1024 a sample (256 left a 1044-token fold's 25k atoms at 85 us a step), a fixed
 // reduction order so the centre is the same every run
 __global__ void __launch_bounds__(1024) centroidK(const float* x, const float* mask, size_t atoms, float* c)
@@ -1699,6 +1791,20 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
   }
 #endif
+  const int sjTail = M.has("trunk.dialect.sampler.scheduleTail") ? (int)M.meta("trunk.dialect.sampler.scheduleTail") : 0;
+  const bool selfJumpOn = (getenv("AF3_SELF_JUMP") && atoi(getenv("AF3_SELF_JUMP")) > 0) &&
+                          ns > 1 && steps >= 20 && sjTail == 0 && !opt.multistep && !realign && opt.motifSlots.empty();
+  auto envFloat = [](const char* name, float def, bool allowZero) -> float {
+    const char* s = getenv(name);
+    if (!s || !*s) return def;
+    const float v = (float)atof(s);
+    return (std::isfinite(v) && (allowZero ? v >= 0.f : v > 0.f)) ? v : def;
+  };
+  const float sjCommitK = envFloat("AF3_SELF_JUMP_COMMIT_K", 3.0f, false);
+  const float sjU50 = envFloat("AF3_SELF_JUMP_U50", 0.08f, false);
+  const float sjU98 = envFloat("AF3_SELF_JUMP_U98", 0.25f, false);
+  const float sjPow = envFloat("AF3_SELF_JUMP_POW", 1.5f, true);
+  const bool sjVerbose = getenv("AF3_SELF_JUMP_VERBOSE") && atoi(getenv("AF3_SELF_JUMP_VERBOSE")) > 0;
 #if CUDART_VERSION >= 12040
   if (loopPath) {
     std::vector<StepScalar> stepTab(steps);
@@ -1736,6 +1842,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_B2_REALIGN_GRAPH
     if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d1, dMask, (int)atoms);
 #endif
+    int sjK = 1;
+    if (selfJumpOn) {
+      const int maxK = std::max(1, std::min(steps - 2, loopAfter - 1));
+      sjK = decideSelfJump(d1, mask, ns, levels, steps, 16.0, sjCommitK, sjU50, sjU98, sjPow, sjVerbose, maxK);
+    }
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
     }
@@ -1743,19 +1854,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const size_t nSingle = fn * (size_t)M.meta("diffusion.conditioning.seqChannels");
     const size_t nSnProj = fn * (size_t)M.meta("diffusion.perTokenChannels");
     if (dfOpt->usePre && dfOpt->preLevels.size() == (size_t)steps && ((nSingle | nSnProj) & 3) == 0) {
-      if (!noiseParams) setNoise(tHats[1]);
+      if (!noiseParams) setNoise(tHats[sjK]);
       float* dcSingle = scratch<float>("dc.single", nSingle);
       float* dnSnProj = scratch<float>("dn.snProj", nSnProj);
       StepScalar* dStepTab = scratch<StepScalar>("sample.stepTab", steps);
       CK(cudaMemcpyAsync(dStepTab, stepTab.data(), (size_t)steps * sizeof(StepScalar), cudaMemcpyHostToDevice, STREAM));
       int* dLoopState = scratch<int>("sample.loopState", 4 + (size_t)ns);
       std::vector<int> initState(4 + (size_t)ns, 0);
-      initState[0] = 1;
+      initState[0] = sjK;
       CK(cudaMemcpyAsync(dLoopState, initState.data(), initState.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      // Finish step 1 Euler update + compute step 2 centroid in one fused pass.
-      eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
-          dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
-          cudaGraphConditionalHandle{});
+      if (sjK > 1) {
+        selfJumpNoiseK<<<blocks(all3), 256, 0, STREAM>>>(
+            dX, d1, dMask, atoms, dSeeds, (uint32_t)sjK, (float)levels[sjK], all3);
+        centroidK<<<ns, 1024, 0, STREAM>>>(dX, dMask, atoms, dC);
+      } else {
+        // Finish step 1 Euler update + compute step 2 centroid in one fused pass.
+        eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
+            dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
+            cudaGraphConditionalHandle{});
+      }
       // Capture steps 2..steps into CUDA conditional while-loop graphs.
       // A turn of the while loop costs ~3.5 us more than an edge between two kernels of one graph (GH200, globaltimer from
       // the step's last kernel setting the condition to the next step's first block: 7.7-9.7 us at 200-600 tokens against
@@ -1882,6 +1999,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           loops.exec[loops.count++] = graph;
           CK(cudaGraphLaunch(graph, STREAM));
         };
+        const int startStep = sjK + 1;
         auto span = [&](int first, int after, bool wide) {
           int count = after - first;
           if (count <= 0) return;
@@ -1891,19 +2009,19 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           (void)wide;
 #endif
           int head = count % unroll;
-          if (first == 2 && unroll > 1 && count >= 4 * unroll) head += 2 * unroll;
+          if (first == startStep && unroll > 1 && count >= 4 * unroll) head += 2 * unroll;
           if (head) run(first + head - 1, 1);
           if (count > head) run(after - 1, unroll);
         };
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-        const int firstWide = qkEnabled ? std::min(loopAfter, qkFirst) : loopAfter;
-        const int afterWide = qkEnabled ? std::min(loopAfter, qkAfter) : loopAfter;
-        span(2, firstWide, false);
+        const int firstWide = qkEnabled ? std::max(startStep, std::min(loopAfter, qkFirst)) : loopAfter;
+        const int afterWide = qkEnabled ? std::max(startStep, std::min(loopAfter, qkAfter)) : loopAfter;
+        span(startStep, firstWide, false);
         span(firstWide, afterWide, true);
         span(afterWide, loopAfter, false);
         diffqk::active = false;
 #else
-        span(2, loopAfter, false);
+        span(startStep, loopAfter, false);
 #endif
 #if LF_DIFF_LOW16_LOOP
         // Only a single contiguous 16-bit suffix can share one capture.
@@ -1937,17 +2055,26 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
+      const int remSteps = steps - sjK;
+      const int sjHeadSteps = unroll > 1 ? (remSteps >= 4 * unroll ? remSteps % unroll + 2 * unroll : remSteps) : 0;
       cudaGraphExec_t headExec = nullptr;
-      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
-      dfOpt->graph = buildLoop(steps, unroll);
-      dfOpt->graphInput = nullptr;
-      CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+      if (sjHeadSteps) { headExec = buildLoop(sjK + sjHeadSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+      if (remSteps > sjHeadSteps) {
+        dfOpt->graph = buildLoop(steps, unroll);
+        dfOpt->graphInput = nullptr;
+        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+      }
       std::vector<float> positions = download(dX, all3);
       // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
       if (headExec) CK(cudaGraphExecDestroy(headExec));
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
+    if (sjK > 1) {
+      selfJumpNoiseK<<<blocks(all3), 256, 0, STREAM>>>(
+          dX, d1, dMask, atoms, dSeeds, (uint32_t)sjK, (float)levels[sjK], all3);
+      return finishOnHost(sjK + 1);
+    }
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     return finishOnHost(2);
   }
@@ -1982,6 +2109,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     d = lf::force::guideContacts(d, atoms, step, steps, ns);
 #endif
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
+    if (step == 1 && selfJumpOn) {
+      const int sjK = decideSelfJump(d, mask, ns, levels, steps, 16.0, sjCommitK, sjU50, sjU98, sjPow, sjVerbose,
+                                     std::max(1, steps - 2));
+      if (sjK > 1) {
+        selfJumpNoiseK<<<blocks(all3), 256, 0, STREAM>>>(
+            dX, d, dMask, atoms, dSeeds, (uint32_t)sjK, (float)levels[sjK], all3);
+        step = sjK;
+        continue;
+      }
+    }
     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
     if (realign && hopperKernels()) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
     else if (realign) rigidAlignK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
